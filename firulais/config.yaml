@@ -1,0 +1,34 @@
+name: "Firulais"
+version: "0.1.0"
+slug: "firulais"
+description: "Your loyal Home Assistant AI browser that fetches the web for you — Playwright + KasmVNC with Zero-Trust auth, Anti-SSRF and auto-sleep."
+url: "https://github.com/TheDarkySide/haos-firulais"
+# Uncomment after first GitHub Actions build & making the GHCR package public:
+# image: "ghcr.io/thedarkyside/firulais-{arch}"
+arch:
+  - amd64
+startup: application
+boot: auto
+init: false
+hassio_role: default
+apparmor: true
+ports:
+  8787/tcp: null
+ports_description:
+  8787/tcp: "Internal HTTP API (/v1/*) + Live View WebSocket (/ws/live) — expose via Cloudflare Tunnel or reverse proxy"
+options:
+  auth_mode: "cloudflare_access"
+  cf_team_domain: ""
+  cf_aud: ""
+  bearer_token: ""
+  max_ram_mb: 1250
+  idle_sleep_sec: 180
+  ephemeral_ttl_sec: 900
+schema:
+  auth_mode: "list(cloudflare_access|bearer_token)"
+  cf_team_domain: "url?"
+  cf_aud: "str?"
+  bearer_token: "password?"
+  max_ram_mb: "int(512,4096)"
+  idle_sleep_sec: "int(60,3600)"
+  ephemeral_ttl_sec: "int(60,3600)"

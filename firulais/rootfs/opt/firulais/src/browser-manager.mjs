@@ -1,0 +1,665 @@
+import { randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import { captureAccessibleSnapshot, captureAnnotatedScreenshot } from "./a11y.mjs";
+import { CHROMIUM_ANTI_SSRF_ARGS, validateNavigationUrl } from "./ssrf.mjs";
+
+export const ProfileSlugSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{1,30}$/, {
+  message: "profileSlug must be lowercase alphanumeric/hyphens (2-31 chars)",
+});
+
+export const ElementRefSchema = z.string().regex(/^e[1-9]\d*$/);
+
+export const OAuthCaptureSchema = z.object({
+  prefix: z
+    .string()
+    .url()
+    .refine((val) => {
+      try {
+        const u = new URL(val);
+        return (
+          u.protocol === "http:" &&
+          (u.hostname === "127.0.0.1" || u.hostname === "localhost") &&
+          Boolean(u.port)
+        );
+      } catch {
+        return false;
+      }
+    }, "prefix must be an http://127.0.0.1:<port>/... or http://localhost:<port>/... loopback callback URL"),
+  ttlSec: z.number().int().min(15).max(300).default(180),
+});
+
+export const CreateSessionSchema = z.discriminatedUnion("mode", [
+  z.object({
+    mode: z.literal("ephemeral"),
+  }),
+  z.object({
+    mode: z.literal("persistent"),
+    profileSlug: ProfileSlugSchema,
+  }),
+]);
+
+export const BrowserActionSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("navigate"),
+    url: z.string().url(),
+    waitUntil: z.enum(["domcontentloaded", "load", "networkidle"]).default("domcontentloaded"),
+  }),
+  z.object({
+    kind: z.literal("click"),
+    ref: ElementRefSchema,
+    button: z.enum(["left", "right"]).default("left"),
+    expectedDomDigest: z.string().min(8).optional(),
+  }),
+  z.object({
+    kind: z.literal("fill"),
+    ref: ElementRefSchema,
+    value: z.string().max(4096),
+    submit: z.boolean().default(false),
+    expectedDomDigest: z.string().min(8).optional(),
+  }),
+  z.object({
+    kind: z.literal("insertText"),
+    text: z.string().min(1).max(4096),
+  }),
+  z.object({
+    kind: z.literal("press"),
+    key: z.string().min(1).max(32),
+  }),
+  z.object({
+    kind: z.literal("select"),
+    ref: ElementRefSchema,
+    values: z.array(z.string()).min(1),
+    expectedDomDigest: z.string().min(8).optional(),
+  }),
+  z.object({
+    kind: z.literal("scroll"),
+    deltaY: z.number().int().min(-4000).max(4000),
+  }),
+]);
+
+export const CHROMIUM_HAOS_ARGS = Object.freeze([
+  "--disable-dev-shm-usage",
+  "--disable-gpu",
+  "--no-zygote",
+  "--renderer-process-limit=2",
+  "--js-flags=--max-old-space-size=512",
+  "--disable-extensions",
+  "--disable-background-networking",
+  "--mute-audio",
+  "--no-first-run",
+  "--no-default-browser-check",
+  ...CHROMIUM_ANTI_SSRF_ARGS,
+]);
+
+async function defaultReadCgroupRamMb() {
+  for (const file of ["/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"]) {
+    try {
+      const raw = (await fs.readFile(file, "utf8")).trim();
+      const bytes = Number(raw);
+      if (Number.isFinite(bytes) && bytes > 0) {
+        return Math.round(bytes / (1024 * 1024));
+      }
+    } catch {
+      // Fallback below on non-Linux hosts
+    }
+  }
+  return Math.round(process.memoryUsage().rss / (1024 * 1024));
+}
+
+async function lazyLoadPlaywrightChromium() {
+  const mod = await import("playwright");
+  return mod.chromium;
+}
+
+/**
+ * Manages KasmVNC (Xvnc) + single active Chromium context with strict RAM limits,
+ * Anti-SSRF route interception, isolated profiles, and idle auto-sleep.
+ */
+export function createBrowserManager(config, deps = {}) {
+  const spawnFn = deps.spawnFn ?? spawn;
+  const readCgroupRamMb = deps.readCgroupRamMb ?? defaultReadCgroupRamMb;
+  const lookupFn = deps.lookupFn;
+  const nowFn = deps.nowFn ?? (() => Date.now());
+  const fsOps = deps.fsOps ?? fs;
+  const getChromium = deps.chromium
+    ? async () => deps.chromium
+    : lazyLoadPlaywrightChromium;
+
+  let xvncProc = null;
+  let active = null; // { id, mode, profileSlug, userDataDir, status, context, page, lastRefs, createdAtMs, lastActiveAtMs }
+  let wsClients = 0;
+
+  function toSessionInfo(s) {
+    if (!s) return null;
+    return {
+      sessionId: s.id,
+      mode: s.mode,
+      profileSlug: s.profileSlug,
+      status: s.status,
+      currentUrl: s.page?.url?.() || "about:blank",
+      createdAtIso: new Date(s.createdAtMs).toISOString(),
+      lastActiveAtIso: new Date(s.lastActiveAtMs).toISOString(),
+    };
+  }
+
+  function ensureXvnc() {
+    if (xvncProc && !xvncProc.killed) return;
+    xvncProc = spawnFn(
+      "Xvnc",
+      [
+        ":99",
+        "-geometry",
+        "1280x800",
+        "-depth",
+        "24",
+        "-disableBasicAuth",
+        "-interface",
+        config.xvncHost,
+        "-websocketPort",
+        String(config.xvncPort),
+      ],
+      { stdio: "ignore" }
+    );
+    xvncProc.on?.("exit", () => {
+      xvncProc = null;
+    });
+  }
+
+  function stopXvnc() {
+    if (!xvncProc) return;
+    try {
+      xvncProc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    xvncProc = null;
+  }
+
+  function resolveProfileDir(slug) {
+    const validSlug = ProfileSlugSchema.parse(slug);
+    const resolvedBase = path.resolve(config.profilesDir);
+    const target = path.resolve(resolvedBase, validSlug);
+    if (!target.startsWith(`${resolvedBase}${path.sep}`)) {
+      throw new Error("Path traversal blocked");
+    }
+    return target;
+  }
+
+  async function createSession(rawInput) {
+    const parsed = CreateSessionSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_REQUEST",
+        message: parsed.error.issues.map((i) => i.message).join("; "),
+      };
+    }
+
+    if (active) {
+      return {
+        ok: false,
+        status: 409,
+        code: "SESSION_CONFLICT",
+        message: `Session ${active.id} is already active (max 1 concurrent context on HAOS)`,
+      };
+    }
+
+    const cgroupMb = await readCgroupRamMb();
+    if (cgroupMb > config.maxRamMb) {
+      return {
+        ok: false,
+        status: 503,
+        code: "MEMORY_PRESSURE",
+        message: `Container RAM ${cgroupMb} MB exceeds limit ${config.maxRamMb} MB`,
+      };
+    }
+
+    const input = parsed.data;
+    let userDataDir;
+    let profileSlug = null;
+
+    if (input.mode === "persistent") {
+      profileSlug = input.profileSlug;
+      userDataDir = resolveProfileDir(profileSlug);
+      await fsOps.mkdir(userDataDir, { recursive: true });
+      // Clean stale Chromium SingletonLock if container previously crashed
+      await fsOps.rm(path.join(userDataDir, "SingletonLock"), { force: true }).catch(() => {});
+    } else {
+      userDataDir = await fsOps.mkdtemp(path.join(os.tmpdir(), "firulais-ephem-"));
+    }
+
+    ensureXvnc();
+    const chromium = await getChromium();
+    const context = await chromium.launchPersistentContext(userDataDir, {
+      headless: false,
+      viewport: { width: 1280, height: 800 },
+      env: { ...process.env, DISPLAY: ":99" },
+      args: [...CHROMIUM_HAOS_ARGS],
+    });
+
+    // Enforce real-time Anti-SSRF on all requests and redirects,
+    // with optional single-use OAuth loopback callback capture (zero socket opened to localhost).
+    if (typeof context.route === "function") {
+      await context.route("**/*", async (route) => {
+        const req = route.request();
+        const reqUrl = req.url();
+        if (reqUrl === "about:blank") {
+          await route.continue();
+          return;
+        }
+
+        if (
+          active?.oauthCapture &&
+          !active.oauthCapture.capturedUrl &&
+          nowFn() <= active.oauthCapture.expiresAtMs &&
+          reqUrl.startsWith(active.oauthCapture.prefix)
+        ) {
+          active.oauthCapture.capturedUrl = reqUrl;
+          if (typeof route.fulfill === "function") {
+            await route.fulfill({
+              status: 200,
+              contentType: "text/html; charset=utf-8",
+              body: "<!doctype html><html><body><h3>Firulais captured OAuth callback</h3><p>Handing off securely to your client...</p></body></html>",
+            });
+          } else {
+            await route.abort("blockedbyclient");
+          }
+          return;
+        }
+
+        const check = await validateNavigationUrl(reqUrl, {
+          lookupFn,
+          allowPrivateNetwork: config.allowPrivateNetwork,
+        });
+        if (!check.ok) {
+          await route.abort("blockedbyclient");
+          return;
+        }
+        await route.continue();
+      });
+    }
+
+    const pages = typeof context.pages === "function" ? context.pages() : [];
+    const page = pages[0] ?? (await context.newPage());
+
+    // Limit open tabs to 2 to protect 8 GB HAOS RAM
+    if (typeof context.on === "function") {
+      context.on("page", async (newPage) => {
+        const currentPages = context.pages();
+        if (currentPages.length > 2) {
+          await newPage.close().catch(() => {});
+        }
+      });
+    }
+
+    const now = nowFn();
+    active = {
+      id: `sess_${randomUUID().slice(0, 12)}`,
+      mode: input.mode,
+      profileSlug,
+      userDataDir,
+      status: "active",
+      context,
+      page,
+      lastRefs: {},
+      oauthCapture: null,
+      createdAtMs: now,
+      lastActiveAtMs: now,
+    };
+
+    return { ok: true, value: toSessionInfo(active) };
+  }
+
+  function getSession(sessionId) {
+    if (!active || active.id !== sessionId) return null;
+    return toSessionInfo(active);
+  }
+
+  async function closeSession(sessionId) {
+    if (!active || (sessionId && active.id !== sessionId)) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    const closing = active;
+    active = null;
+    try {
+      await closing.context.close();
+    } catch {
+      // ignore close error
+    }
+    if (closing.mode === "ephemeral") {
+      await fsOps.rm(closing.userDataDir, { recursive: true, force: true }).catch(() => {});
+    }
+    return { ok: true, value: { closedSessionId: closing.id } };
+  }
+
+  async function snapshot(sessionId) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    active.lastActiveAtMs = nowFn();
+    const snap = await captureAccessibleSnapshot(active.page);
+    active.lastRefs = snap.refs;
+    return {
+      ok: true,
+      value: {
+        sessionId: active.id,
+        backend: "haos-firulais",
+        ...snap,
+      },
+    };
+  }
+
+  async function screenshot(sessionId, highlightRefs = []) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    active.lastActiveAtMs = nowFn();
+    const shot = await captureAnnotatedScreenshot(active.page, {
+      highlightRefs,
+      refs: active.lastRefs,
+    });
+    return {
+      ok: true,
+      value: {
+        sessionId: active.id,
+        ...shot,
+      },
+    };
+  }
+
+  async function act(sessionId, rawAction, { bypassHitlPause = false } = {}) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+
+    const parsed = BrowserActionSchema.safeParse(rawAction);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_ACTION",
+        message: parsed.error.issues.map((i) => i.message).join("; "),
+      };
+    }
+
+    const action = parsed.data;
+
+    // Allow human clipboard/2FA insertText even while paused for takeover; block agent actions
+    if (active.status === "paused_hitl" && !bypassHitlPause && action.kind !== "insertText") {
+      return {
+        ok: false,
+        status: 409,
+        code: "SESSION_PAUSED_HITL",
+        message: "Session is paused for HITL/human takeover",
+      };
+    }
+
+    // Anti-drift DOM digest check for ref-based mutations
+    if ("expectedDomDigest" in action && action.expectedDomDigest && "ref" in action) {
+      const currentDigest = active.lastRefs?.[action.ref]?.domDigest;
+      if (!currentDigest || currentDigest !== action.expectedDomDigest) {
+        return {
+          ok: false,
+          status: 409,
+          code: "STALE_DOM_DIGEST",
+          message: `Element [${action.ref}] changed since snapshot — aborting action`,
+        };
+      }
+    }
+
+    active.lastActiveAtMs = nowFn();
+    const { page } = active;
+
+    switch (action.kind) {
+      case "navigate": {
+        const check = await validateNavigationUrl(action.url, {
+          lookupFn,
+          allowPrivateNetwork: config.allowPrivateNetwork,
+        });
+        if (!check.ok) {
+          return {
+            ok: false,
+            status: 403,
+            code: "SSRF_BLOCKED",
+            message: check.reason,
+          };
+        }
+        await page.goto(check.url, { waitUntil: action.waitUntil, timeout: 25_000 });
+        return { ok: true, value: { url: page.url() } };
+      }
+
+      case "click": {
+        const locator = page.locator(`[data-firulais-ref="${action.ref}"]`).first();
+        await locator.click({ button: action.button, timeout: 10_000 });
+        return { ok: true, value: { url: page.url() } };
+      }
+
+      case "fill": {
+        const locator = page.locator(`[data-firulais-ref="${action.ref}"]`).first();
+        await locator.fill(action.value, { timeout: 10_000 });
+        if (action.submit) {
+          await page.keyboard.press("Enter");
+        }
+        return { ok: true, value: { url: page.url() } };
+      }
+
+      case "insertText": {
+        await page.keyboard.insertText(action.text);
+        return { ok: true, value: { url: page.url() } };
+      }
+
+      case "press": {
+        await page.keyboard.press(action.key);
+        return { ok: true, value: { url: page.url() } };
+      }
+
+      case "select": {
+        const locator = page.locator(`[data-firulais-ref="${action.ref}"]`).first();
+        await locator.selectOption(action.values, { timeout: 10_000 });
+        return { ok: true, value: { url: page.url() } };
+      }
+
+      case "scroll": {
+        await page.mouse.wheel(0, action.deltaY);
+        return { ok: true, value: { url: page.url() } };
+      }
+    }
+  }
+
+  async function pause(sessionId) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    active.status = "paused_hitl";
+    active.lastActiveAtMs = nowFn();
+    return { ok: true, value: toSessionInfo(active) };
+  }
+
+  async function resume(sessionId) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    if (active.mode === "persistent" && typeof active.context.storageState === "function") {
+      await active.context
+        .storageState({ path: path.join(active.userDataDir, "storage-state.json") })
+        .catch(() => {});
+    }
+    active.status = "active";
+    active.lastActiveAtMs = nowFn();
+    return { ok: true, value: toSessionInfo(active) };
+  }
+
+  function armOAuthCapture(sessionId, rawInput) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    const parsed = OAuthCaptureSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_OAUTH_PREFIX",
+        message: parsed.error.issues.map((i) => i.message).join("; "),
+      };
+    }
+    const expiresAtMs = nowFn() + parsed.data.ttlSec * 1000;
+    active.oauthCapture = {
+      prefix: parsed.data.prefix,
+      expiresAtMs,
+      capturedUrl: null,
+    };
+    active.lastActiveAtMs = nowFn();
+    return {
+      ok: true,
+      value: {
+        armed: true,
+        prefix: parsed.data.prefix,
+        expiresAtIso: new Date(expiresAtMs).toISOString(),
+      },
+    };
+  }
+
+  function consumeOAuthCapture(sessionId) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    const cap = active.oauthCapture;
+    if (!cap) {
+      return { ok: true, value: { captured: false, callbackUrl: null } };
+    }
+    if (nowFn() > cap.expiresAtMs && !cap.capturedUrl) {
+      active.oauthCapture = null;
+      return { ok: true, value: { captured: false, expired: true, callbackUrl: null } };
+    }
+    if (!cap.capturedUrl) {
+      return { ok: true, value: { captured: false, callbackUrl: null } };
+    }
+    // Single-use consume: wipe immediately from volatile memory
+    const callbackUrl = cap.capturedUrl;
+    active.oauthCapture = null;
+    active.lastActiveAtMs = nowFn();
+    return { ok: true, value: { captured: true, callbackUrl } };
+  }
+
+  function onWsClientConnect() {
+    wsClients += 1;
+    if (active) active.lastActiveAtMs = nowFn();
+  }
+
+  function onWsClientDisconnect() {
+    wsClients = Math.max(0, wsClients - 1);
+    if (active) active.lastActiveAtMs = nowFn();
+  }
+
+  async function tickIdle() {
+    const now = nowFn();
+    if (wsClients > 0) return { slept: false, reason: "ws_connected" };
+
+    if (active) {
+      if (active.status === "paused_hitl") {
+        return { slept: false, reason: "paused_hitl" };
+      }
+      const idleMs = now - active.lastActiveAtMs;
+      const ephemeralExpired =
+        active.mode === "ephemeral" && now - active.createdAtMs >= config.ephemeralTtlSec * 1000;
+
+      if (idleMs >= config.idleSleepSec * 1000 || ephemeralExpired) {
+        await closeSession(active.id);
+        stopXvnc();
+        return { slept: true, reason: ephemeralExpired ? "ephemeral_ttl" : "idle_timeout" };
+      }
+      return { slept: false, reason: "active" };
+    }
+
+    if (xvncProc) {
+      stopXvnc();
+      return { slept: true, reason: "xvnc_orphan_stopped" };
+    }
+
+    return { slept: false, reason: "already_sleeping" };
+  }
+
+  async function listProfiles() {
+    try {
+      const entries = await fsOps.readdir(config.profilesDir, { withFileTypes: true });
+      const profiles = entries
+        .filter((e) => e.isDirectory() && ProfileSlugSchema.safeParse(e.name).success)
+        .map((e) => ({
+          slug: e.name,
+          inUse: active?.profileSlug === e.name,
+        }));
+      return { ok: true, value: profiles };
+    } catch {
+      return { ok: true, value: [] };
+    }
+  }
+
+  async function purgeProfile(slug) {
+    const parsed = ProfileSlugSchema.safeParse(slug);
+    if (!parsed.success) {
+      return { ok: false, status: 400, code: "INVALID_SLUG", message: "Invalid profile slug" };
+    }
+    if (active?.profileSlug === parsed.data) {
+      return {
+        ok: false,
+        status: 409,
+        code: "PROFILE_IN_USE",
+        message: "Cannot purge an active profile; close the session first",
+      };
+    }
+    const target = resolveProfileDir(parsed.data);
+    await fsOps.rm(target, { recursive: true, force: true });
+    return { ok: true, value: { purged: parsed.data } };
+  }
+
+  async function getHealth() {
+    const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+    const cgroupMb = await readCgroupRamMb();
+    const ratio = cgroupMb / config.maxRamMb;
+    const pressureLevel = ratio >= 0.85 ? "CRITICAL" : ratio >= 0.7 ? "WARN" : "NORMAL";
+
+    return {
+      ok: true,
+      rssMb,
+      cgroupMb,
+      maxRamMb: config.maxRamMb,
+      pressureLevel,
+      xvncRunning: Boolean(xvncProc && !xvncProc.killed),
+      wsClients,
+      activeSessions: active ? 1 : 0,
+      activeSession: toSessionInfo(active),
+    };
+  }
+
+  async function shutdown() {
+    if (active) {
+      await closeSession(active.id);
+    }
+    stopXvnc();
+  }
+
+  return {
+    createSession,
+    getSession,
+    closeSession,
+    snapshot,
+    screenshot,
+    act,
+    pause,
+    resume,
+    armOAuthCapture,
+    consumeOAuthCapture,
+    onWsClientConnect,
+    onWsClientDisconnect,
+    tickIdle,
+    listProfiles,
+    purgeProfile,
+    getHealth,
+    shutdown,
+  };
+}

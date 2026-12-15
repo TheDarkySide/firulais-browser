@@ -1,0 +1,7 @@
+build_from:
+  amd64: "mcr.microsoft.com/playwright:v1.66.0-noble"
+labels:
+  org.opencontainers.image.title: "Firulais — Zero-Trust AI Browser Add-on"
+  org.opencontainers.image.description: "Playwright + KasmVNC interactive browser sandbox for AI agents on Home Assistant OS"
+  org.opencontainers.image.source: "https://github.com/TheDarkySide/haos-firulais"
+  org.opencontainers.image.licenses: "MIT"

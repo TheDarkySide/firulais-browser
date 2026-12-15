@@ -1,0 +1,27 @@
+network:
+  protocol: http
+  interface: 127.0.0.1
+  websocket_port: 6900
+  ssl:
+    require_ssl: false
+
+desktop:
+  resolution:
+    width: 1280
+    height: 800
+  allow_resize: false
+
+encoding:
+  max_frame_rate: 24
+  rect_encoding_mode:
+    min_quality: 4
+    max_quality: 7
+
+data_loss_prevention:
+  clipboard:
+    server_to_client:
+      enabled: true
+      size: 524288
+    client_to_server:
+      enabled: true
+      size: 524288

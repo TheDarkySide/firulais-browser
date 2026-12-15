@@ -1,0 +1,20 @@
+{
+  "name": "firulais-runner",
+  "version": "0.1.0",
+  "description": "Zero-Trust AI Browser runner (Playwright + KasmVNC) for Home Assistant OS",
+  "type": "module",
+  "main": "src/server.mjs",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "jose": "^5.9.6",
+    "playwright": "1.66.0",
+    "ws": "^8.18.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "vitest": "^3.0.0"
+  }
+}
