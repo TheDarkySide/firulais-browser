@@ -249,6 +249,17 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
           sendJson(res, 200, { ok: true, value: result.value });
           return;
         }
+
+        if (subRoute === "viewport" && !subAction && method === "POST") {
+          const body = await readJsonBody(req);
+          const result = await browserManager.setViewport(sessionId, body);
+          if (!result.ok) {
+            sendJson(res, result.status, { ok: false, error: { code: result.code, message: result.message } });
+            return;
+          }
+          sendJson(res, 200, { ok: true, value: result.value });
+          return;
+        }
       }
 
       sendJson(res, 404, { ok: false, error: { code: "NOT_FOUND", message: "Route not found" } });
@@ -285,9 +296,122 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
       }
 
       const requestedViewOnly = urlObj.searchParams.get("viewOnly") === "1";
+      const wsMode = urlObj.searchParams.get("mode") || "rfb";
 
       wss.handleUpgrade(req, socket, head, (clientWs) => {
         browserManager.onWsClientConnect();
+
+        if (wsMode === "cdp") {
+          let closed = false;
+          let screencast = null;
+
+          const sendSafe = (obj) => {
+            if (!closed && clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(JSON.stringify(obj));
+            }
+          };
+
+          const startStream = async () => {
+            if (screencast) {
+              await screencast.stop();
+              screencast = null;
+            }
+            const current = browserManager.getSession(sid);
+            if (!current || closed) return;
+            sendSafe({
+              type: "state",
+              session: current,
+              viewOnly: requestedViewOnly || current.status === "active",
+            });
+            screencast = await browserManager.attachScreencast(sid, (frame) => {
+              sendSafe({
+                type: "frame",
+                mimeType: "image/jpeg",
+                data: frame.data,
+                width: frame.width,
+                height: frame.height,
+                url: frame.url,
+              });
+            });
+            await screencast?.pushInitialFrame?.();
+          };
+
+          void startStream().catch((err) => {
+            sendSafe({ type: "error", message: err instanceof Error ? err.message : String(err) });
+          });
+
+          const cleanupCdp = async () => {
+            if (closed) return;
+            closed = true;
+            browserManager.onWsClientDisconnect();
+            if (screencast) {
+              const s = screencast;
+              screencast = null;
+              await s.stop().catch(() => {});
+            }
+            if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+          };
+
+          clientWs.on("message", async (raw) => {
+            if (closed) return;
+            let msg;
+            try {
+              msg = JSON.parse(raw.toString("utf8"));
+            } catch {
+              return;
+            }
+
+            if (msg?.type === "ping") {
+              sendSafe({ type: "pong", ts: Date.now() });
+              return;
+            }
+
+            if (msg?.type === "refresh") {
+              await screencast?.pushInitialFrame?.();
+              return;
+            }
+
+            const liveSession = browserManager.getSession(sid);
+            if (!liveSession) {
+              sendSafe({ type: "closed", reason: "SESSION_NOT_FOUND" });
+              await cleanupCdp();
+              return;
+            }
+
+            if (msg?.type === "resize") {
+              const resized = await browserManager.setViewport(sid, {
+                width: msg.width,
+                height: msg.height,
+                preset: msg.preset || "custom",
+              });
+              if (resized.ok) {
+                await startStream();
+              }
+              return;
+            }
+
+            const enforceViewOnly = requestedViewOnly || liveSession.status === "active";
+            if (enforceViewOnly) {
+              sendSafe({ type: "locked", reason: "AGENT_RUNNING" });
+              return;
+            }
+
+            try {
+              await browserManager.dispatchLiveInput(sid, msg);
+              // Push quick refresh frame for low-activity pages (e.g. caret/focus changes)
+              setTimeout(() => {
+                void screencast?.pushInitialFrame?.();
+              }, 80);
+            } catch (err) {
+              sendSafe({ type: "error", message: err instanceof Error ? err.message : String(err) });
+            }
+          });
+
+          clientWs.on("close", () => void cleanupCdp());
+          clientWs.on("error", () => void cleanupCdp());
+          return;
+        }
+
         const upstreamUrl = `ws://${resolvedConfig.xvncHost}:${resolvedConfig.xvncPort}/websockify`;
         const upstreamWs = openUpstreamWs(upstreamUrl);
         const pendingToUpstream = [];

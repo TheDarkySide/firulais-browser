@@ -61,8 +61,12 @@ function createFakePage() {
       press: async () => {},
     },
     mouse: {
+      click: async (x, y) => clicks.push({ x, y }),
+      dblclick: async (x, y) => clicks.push({ dbl: true, x, y }),
+      move: async () => {},
       wheel: async () => {},
     },
+    setViewportSize: async () => {},
     close: async () => {},
     _clicks: clicks,
     _insertedTexts: insertedTexts,
@@ -415,5 +419,69 @@ describe("BrowserManager & HTTP/WS Server Integration", () => {
       })
     ).json();
     expect(secondConsume.value).toEqual({ captured: false, callbackUrl: null });
+  });
+
+  it("supports dynamic mobile/desktop viewport resize and CDP live canvas WebSocket with viewOnly enforcement", async () => {
+    const deps = createFakeDeps({ ramMb: 300 });
+    const config = loadConfig({
+      AUTH_MODE: "bearer_token",
+      BEARER_TOKEN: "test-firulais-bearer-secret-9999",
+    });
+
+    const manager = createBrowserManager(config, deps);
+    const { server } = createApp({ config, manager });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(async () => {
+      await manager.shutdown();
+      await new Promise((resolve) => server.close(resolve));
+    });
+
+    const port = server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    const headers = {
+      authorization: "Bearer test-firulais-bearer-secret-9999",
+      "content-type": "application/json",
+    };
+
+    const { value: session } = await (
+      await fetch(`${base}/v1/sessions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ mode: "ephemeral" }),
+      })
+    ).json();
+
+    // Resize to mobile 390x844 via REST
+    const vpRes = await (
+      await fetch(`${base}/v1/sessions/${session.sessionId}/viewport`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ width: 390, height: 844, preset: "mobile" }),
+      })
+    ).json();
+    expect(vpRes.ok).toBe(true);
+    expect(vpRes.value.viewport).toEqual({ width: 390, height: 844 });
+
+    // Connect CDP live WS while session is active -> input is locked (AGENT_RUNNING)
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}/ws/live?sid=${session.sessionId}&mode=cdp&viewOnly=0&token=test-firulais-bearer-secret-9999`
+    );
+    const messages = [];
+    ws.on("message", (d) => messages.push(JSON.parse(d.toString("utf8"))));
+    await new Promise((resolve) => ws.once("open", resolve));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    ws.send(JSON.stringify({ type: "click", x: 100, y: 200 }));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(messages.some((m) => m.type === "locked")).toBe(true);
+    expect(deps.getLastPage()._clicks).toHaveLength(0);
+
+    // Pause for human takeover -> click now reaches page.mouse.click!
+    await manager.pause(session.sessionId);
+    ws.send(JSON.stringify({ type: "click", x: 120, y: 240 }));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(deps.getLastPage()._clicks).toEqual([{ x: 120, y: 240 }]);
+
+    ws.close();
   });
 });

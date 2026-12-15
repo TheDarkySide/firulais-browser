@@ -9,7 +9,7 @@ desktop:
   resolution:
     width: 1280
     height: 800
-  allow_resize: false
+  allow_resize: true
 
 encoding:
   max_frame_rate: 24

@@ -35,12 +35,30 @@ export const OAuthCaptureSchema = z.object({
 export const CreateSessionSchema = z.discriminatedUnion("mode", [
   z.object({
     mode: z.literal("ephemeral"),
+    viewport: z
+      .object({
+        width: z.number().int().min(320).max(1920),
+        height: z.number().int().min(480).max(1200),
+      })
+      .optional(),
   }),
   z.object({
     mode: z.literal("persistent"),
     profileSlug: ProfileSlugSchema,
+    viewport: z
+      .object({
+        width: z.number().int().min(320).max(1920),
+        height: z.number().int().min(480).max(1200),
+      })
+      .optional(),
   }),
 ]);
+
+export const ViewportSchema = z.object({
+  width: z.number().int().min(320).max(1920),
+  height: z.number().int().min(480).max(1200),
+  preset: z.enum(["mobile", "desktop", "custom"]).default("custom"),
+});
 
 export const BrowserActionSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -139,6 +157,7 @@ export function createBrowserManager(config, deps = {}) {
       mode: s.mode,
       profileSlug: s.profileSlug,
       status: s.status,
+      viewport: s.viewport,
       currentUrl: s.page?.url?.() || "about:blank",
       createdAtIso: new Date(s.createdAtMs).toISOString(),
       lastActiveAtIso: new Date(s.lastActiveAtMs).toISOString(),
@@ -232,11 +251,13 @@ export function createBrowserManager(config, deps = {}) {
       userDataDir = await fsOps.mkdtemp(path.join(os.tmpdir(), "firulais-ephem-"));
     }
 
+    const viewport = input.viewport ?? { width: 1280, height: 800 };
+
     ensureXvnc();
     const chromium = await getChromium();
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: false,
-      viewport: { width: 1280, height: 800 },
+      viewport,
       env: { ...process.env, DISPLAY: ":99" },
       args: [...CHROMIUM_HAOS_ARGS],
     });
@@ -314,6 +335,7 @@ export function createBrowserManager(config, deps = {}) {
       profileSlug,
       userDataDir,
       status: "active",
+      viewport,
       context,
       page,
       pageCrashed: false,
@@ -585,6 +607,164 @@ export function createBrowserManager(config, deps = {}) {
     return { ok: true, value: { captured: true, callbackUrl } };
   }
 
+  async function setViewport(sessionId, rawInput) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    const parsed = ViewportSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_VIEWPORT",
+        message: parsed.error.issues.map((i) => i.message).join("; "),
+      };
+    }
+    const page = await ensureHealthyPage();
+    const next = { width: parsed.data.width, height: parsed.data.height };
+    if (typeof page.setViewportSize === "function") {
+      await page.setViewportSize(next);
+    }
+    active.viewport = next;
+    active.lastActiveAtMs = nowFn();
+    return { ok: true, value: toSessionInfo(active) };
+  }
+
+  /**
+   * Starts a live CDP JPEG screencast on the active page (zero bytes when idle, ~15-24fps on activity).
+   * Returns a stop() cleanup function.
+   */
+  async function attachScreencast(sessionId, onFrame, opts = {}) {
+    if (!active || active.id !== sessionId) {
+      return null;
+    }
+    const page = await ensureHealthyPage();
+    if (typeof active.context.newCDPSession !== "function") {
+      return {
+        stop: async () => {},
+        pushInitialFrame: async () => {},
+      };
+    }
+
+    const cdp = await active.context.newCDPSession(page);
+    let stopped = false;
+
+    const quality = opts.quality ?? 72;
+    const maxWidth = opts.maxWidth ?? active.viewport?.width ?? 1280;
+    const maxHeight = opts.maxHeight ?? active.viewport?.height ?? 800;
+
+    cdp.on("Page.screencastFrame", async (params) => {
+      if (stopped) return;
+      try {
+        await cdp.send("Page.screencastFrameAck", { sessionId: params.sessionId });
+      } catch {
+        // ignore ack race on disconnect
+      }
+      if (!stopped && active && active.id === sessionId) {
+        onFrame({
+          data: params.data,
+          width: params.metadata?.deviceWidth || active.viewport?.width || 1280,
+          height: params.metadata?.deviceHeight || active.viewport?.height || 800,
+          url: page.url(),
+        });
+      }
+    });
+
+    await cdp.send("Page.startScreencast", {
+      format: "jpeg",
+      quality,
+      maxWidth,
+      maxHeight,
+      everyNthFrame: 1,
+    });
+
+    const pushInitialFrame = async () => {
+      if (stopped) return;
+      try {
+        const buf = await page.screenshot({ type: "jpeg", quality });
+        if (!stopped) {
+          onFrame({
+            data: buf.toString("base64"),
+            width: active?.viewport?.width ?? 1280,
+            height: active?.viewport?.height ?? 800,
+            url: page.url(),
+          });
+        }
+      } catch {
+        // ignore initial frame error
+      }
+    };
+
+    const stop = async () => {
+      if (stopped) return;
+      stopped = true;
+      try {
+        await cdp.send("Page.stopScreencast");
+      } catch {
+        // ignore
+      }
+      try {
+        await cdp.detach();
+      } catch {
+        // ignore
+      }
+    };
+
+    return { stop, pushInitialFrame };
+  }
+
+  /**
+   * Executes low-latency human pointer/touch/keyboard input coming from the live canvas WS.
+   */
+  async function dispatchLiveInput(sessionId, evt) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, code: "SESSION_NOT_FOUND" };
+    }
+    active.lastActiveAtMs = nowFn();
+    const page = await ensureHealthyPage();
+    const vw = active.viewport?.width ?? 1280;
+    const vh = active.viewport?.height ?? 800;
+    const clampX = (n) => Math.max(0, Math.min(vw - 1, Math.round(Number(n) || 0)));
+    const clampY = (n) => Math.max(0, Math.min(vh - 1, Math.round(Number(n) || 0)));
+
+    switch (evt?.type) {
+      case "click": {
+        const x = clampX(evt.x);
+        const y = clampY(evt.y);
+        await page.mouse.click(x, y, { button: evt.button === "right" ? "right" : "left" });
+        return { ok: true };
+      }
+      case "dblclick": {
+        await page.mouse.dblclick(clampX(evt.x), clampY(evt.y));
+        return { ok: true };
+      }
+      case "move": {
+        await page.mouse.move(clampX(evt.x), clampY(evt.y));
+        return { ok: true };
+      }
+      case "wheel": {
+        const dx = Math.max(-2000, Math.min(2000, Math.round(Number(evt.deltaX) || 0)));
+        const dy = Math.max(-2000, Math.min(2000, Math.round(Number(evt.deltaY) || 0)));
+        await page.mouse.wheel(dx, dy);
+        return { ok: true };
+      }
+      case "insertText": {
+        if (typeof evt.text === "string" && evt.text.length > 0 && evt.text.length <= 4096) {
+          await page.keyboard.insertText(evt.text);
+        }
+        return { ok: true };
+      }
+      case "key": {
+        if (typeof evt.key === "string" && evt.key.length > 0 && evt.key.length <= 32) {
+          await page.keyboard.press(evt.key);
+        }
+        return { ok: true };
+      }
+      default:
+        return { ok: false, code: "UNKNOWN_INPUT_TYPE" };
+    }
+  }
+
   function onWsClientConnect() {
     wsClients += 1;
     if (active) active.lastActiveAtMs = nowFn();
@@ -693,6 +873,9 @@ export function createBrowserManager(config, deps = {}) {
     resume,
     armOAuthCapture,
     consumeOAuthCapture,
+    setViewport,
+    attachScreencast,
+    dispatchLiveInput,
     onWsClientConnect,
     onWsClientDisconnect,
     tickIdle,
