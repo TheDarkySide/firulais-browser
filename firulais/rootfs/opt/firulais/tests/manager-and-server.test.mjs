@@ -22,8 +22,8 @@ function createFakePage() {
       currentUrl = url;
     },
     evaluate: async (fn, arg) => {
-      // Simulate snapshot extraction (numeric maxNodes arg) vs screenshot overlay (array/undefined)
-      if (typeof arg === "number") {
+      // Simulate snapshot extraction (numeric maxNodes arg or { limit } object) vs screenshot overlay
+      if (typeof arg === "number" || (arg && typeof arg.limit === "number")) {
         return [
           {
             ref: "e1",
@@ -483,5 +483,62 @@ describe("BrowserManager & HTTP/WS Server Integration", () => {
     expect(deps.getLastPage()._clicks).toEqual([{ x: 120, y: 240 }]);
 
     ws.close();
+  });
+
+  it("extracts and clicks elements inside cross-origin child iframes with offset-adjusted bboxes", async () => {
+    const iframeClicks = [];
+    const childFrame = {
+      url: () => "https://checkout.stripe.com/embed",
+      frameElement: async () => ({ boundingBox: async () => ({ x: 100, y: 200, width: 400, height: 300 }) }),
+      evaluate: async (_fn, { start, offsetX, offsetY }) => ({
+        nodes: [
+          {
+            ref: `e${start}`,
+            role: "button",
+            name: "Pay Inside Iframe",
+            tagName: "button",
+            isPassword: false,
+            value: "",
+            bbox: { x: 20 + offsetX, y: 30 + offsetY, width: 140, height: 40 },
+          },
+        ],
+        nextCounter: start + 1,
+      }),
+      locator: (sel) => ({
+        first: () => ({
+          click: async () => iframeClicks.push(sel),
+        }),
+      }),
+    };
+
+    const deps = createFakeDeps({ ramMb: 300 });
+    const origLaunch = deps.chromium.launchPersistentContext;
+    deps.chromium.launchPersistentContext = async (...args) => {
+      const ctx = await origLaunch(...args);
+      const mainPage = ctx.pages()[0];
+      mainPage.frames = () => [mainPage, childFrame];
+      return ctx;
+    };
+
+    const config = loadConfig({
+      AUTH_MODE: "bearer_token",
+      BEARER_TOKEN: "test-firulais-bearer-secret-9999",
+    });
+    const manager = createBrowserManager(config, deps);
+    const created = await manager.createSession({ mode: "ephemeral" });
+    expect(created.ok).toBe(true);
+
+    const snap = await manager.snapshot(created.value.sessionId);
+    expect(snap.ok).toBe(true);
+    expect(snap.value.treeText).toContain("# iframe[1]");
+    expect(snap.value.treeText).toContain('button "Pay Inside Iframe" [e3]');
+    expect(snap.value.refs.e3.frameIndex).toBe(1);
+    expect(snap.value.refs.e3.bbox).toEqual({ x: 120, y: 230, width: 140, height: 40 });
+
+    const clickRes = await manager.act(created.value.sessionId, { kind: "click", ref: "e3" });
+    expect(clickRes.ok).toBe(true);
+    expect(iframeClicks).toEqual(['[data-firulais-ref="e3"]']);
+
+    await manager.shutdown();
   });
 });

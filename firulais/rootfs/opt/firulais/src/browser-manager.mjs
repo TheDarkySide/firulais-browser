@@ -465,6 +465,16 @@ export function createBrowserManager(config, deps = {}) {
     active.lastActiveAtMs = nowFn();
     const page = await ensureHealthyPage();
 
+    const resolveRefTarget = (ref) => {
+      const meta = active.lastRefs?.[ref];
+      const frames = typeof page.frames === "function" ? page.frames() : [page];
+      const targetFrame =
+        meta && typeof meta.frameIndex === "number" && frames[meta.frameIndex]
+          ? frames[meta.frameIndex]
+          : page;
+      return targetFrame.locator(`[data-firulais-ref="${ref}"]`).first();
+    };
+
     switch (action.kind) {
       case "navigate": {
         const check = await validateNavigationUrl(action.url, {
@@ -495,13 +505,13 @@ export function createBrowserManager(config, deps = {}) {
       }
 
       case "click": {
-        const locator = page.locator(`[data-firulais-ref="${action.ref}"]`).first();
+        const locator = resolveRefTarget(action.ref);
         await locator.click({ button: action.button, timeout: 10_000 });
         return { ok: true, value: { url: page.url() } };
       }
 
       case "fill": {
-        const locator = page.locator(`[data-firulais-ref="${action.ref}"]`).first();
+        const locator = resolveRefTarget(action.ref);
         await locator.fill(action.value, { timeout: 10_000 });
         if (action.submit) {
           await page.keyboard.press("Enter");
@@ -520,7 +530,7 @@ export function createBrowserManager(config, deps = {}) {
       }
 
       case "select": {
-        const locator = page.locator(`[data-firulais-ref="${action.ref}"]`).first();
+        const locator = resolveRefTarget(action.ref);
         await locator.selectOption(action.values, { timeout: 10_000 });
         return { ok: true, value: { url: page.url() } };
       }

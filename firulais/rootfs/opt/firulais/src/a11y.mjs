@@ -31,7 +31,119 @@ export function computeDomDigest({ url, ref, role, name, value = "" }) {
 }
 
 /**
- * Captures a compact, token-efficient Accessibility snapshot with ephemeral [eN] DOM markers.
+ * Extracts interactive visible elements inside a single Playwright Frame, assigning ephemeral
+ * `data-firulais-ref="eN"` attributes starting from `startCounter`.
+ */
+async function extractFrameNodes(frame, { startCounter, maxNodes, frameOffsetX = 0, frameOffsetY = 0 }) {
+  return frame.evaluate(
+    ({ start, limit, offsetX, offsetY }) => {
+      const INTERACTIVE_SELECTOR = [
+        "a[href]",
+        "button",
+        "input",
+        "textarea",
+        "select",
+        "[role='button']",
+        "[role='link']",
+        "[role='textbox']",
+        "[role='checkbox']",
+        "[role='radio']",
+        "[role='switch']",
+        "[role='combobox']",
+        "[role='tab']",
+        "[role='menuitem']",
+        "[contenteditable='true']",
+      ].join(",");
+
+      document.querySelectorAll("[data-firulais-ref]").forEach((el) => {
+        el.removeAttribute("data-firulais-ref");
+      });
+
+      const elements = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
+      const results = [];
+      let counter = start;
+
+      for (const el of elements) {
+        if (results.length >= limit) break;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
+          continue;
+        }
+
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) continue;
+
+        const tagName = el.tagName.toLowerCase();
+        const inputType = tagName === "input" ? (el.getAttribute("type") || "text").toLowerCase() : undefined;
+        if (inputType === "hidden") continue;
+
+        const isPassword =
+          inputType === "password" ||
+          (el.getAttribute("autocomplete") || "").toLowerCase().includes("one-time-code");
+
+        const ref = `e${counter++}`;
+        el.setAttribute("data-firulais-ref", ref);
+
+        const explicitRole = el.getAttribute("role");
+        const role =
+          explicitRole ||
+          (tagName === "a"
+            ? "link"
+            : tagName === "button"
+              ? "button"
+              : tagName === "textarea"
+                ? "textbox"
+                : tagName === "select"
+                  ? "combobox"
+                  : inputType === "checkbox"
+                    ? "checkbox"
+                    : inputType === "radio"
+                      ? "radio"
+                      : inputType === "submit" || inputType === "button"
+                        ? "button"
+                        : "textbox");
+
+        const ariaLabel = el.getAttribute("aria-label") || "";
+        const placeholder = el.getAttribute("placeholder") || "";
+        const innerText = (el.innerText || el.textContent || "").trim().slice(0, 120);
+        const labelText =
+          el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)
+            ? (document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.textContent || "").trim()
+            : "";
+
+        const name = (ariaLabel || labelText || innerText || placeholder || el.getAttribute("name") || "").slice(0, 120);
+        const rawValue =
+          tagName === "input" || tagName === "textarea" || tagName === "select"
+            ? String(el.value ?? "").slice(0, 120)
+            : "";
+
+        results.push({
+          ref,
+          role,
+          name,
+          tagName,
+          inputType,
+          isPassword,
+          value: isPassword ? "[REDACTED]" : rawValue,
+          bbox: {
+            x: Math.round(rect.x + offsetX),
+            y: Math.round(rect.y + offsetY),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+          },
+        });
+      }
+
+      return { nodes: results, nextCounter: counter };
+    },
+    { start: startCounter, limit: maxNodes, offsetX: frameOffsetX, offsetY: frameOffsetY }
+  );
+}
+
+/**
+ * Captures a compact, token-efficient Accessibility snapshot across the main frame AND
+ * visible child iframes (including cross-origin OOPIFs via Playwright CDP), assigning
+ * ephemeral [eN] DOM markers and accurate viewport-relative bounding boxes.
  * @param {import('playwright').Page} page
  * @param {{ maxNodes?: number }} [opts]
  */
@@ -41,135 +153,88 @@ export async function captureAccessibleSnapshot(page, { maxNodes = 250 } = {}) {
   const rawTitle = await page.title();
   const safeTitle = scrubSensitiveText(rawTitle);
 
-  const rawNodes = await page.evaluate((limit) => {
-    const INTERACTIVE_SELECTOR = [
-      "a[href]",
-      "button",
-      "input",
-      "textarea",
-      "select",
-      "[role='button']",
-      "[role='link']",
-      "[role='textbox']",
-      "[role='checkbox']",
-      "[role='radio']",
-      "[role='switch']",
-      "[role='combobox']",
-      "[role='tab']",
-      "[role='menuitem']",
-      "[contenteditable='true']",
-    ].join(",");
-
-    // Clean stale markers first
-    document.querySelectorAll("[data-firulais-ref]").forEach((el) => {
-      el.removeAttribute("data-firulais-ref");
-    });
-
-    const elements = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
-    const results = [];
-    let counter = 1;
-
-    for (const el of elements) {
-      if (results.length >= limit) break;
-      const style = window.getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
-        continue;
-      }
-
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) continue;
-
-      const tagName = el.tagName.toLowerCase();
-      const inputType = tagName === "input" ? (el.getAttribute("type") || "text").toLowerCase() : undefined;
-      if (inputType === "hidden") continue;
-
-      const isPassword =
-        inputType === "password" ||
-        (el.getAttribute("autocomplete") || "").toLowerCase().includes("one-time-code");
-
-      const ref = `e${counter++}`;
-      el.setAttribute("data-firulais-ref", ref);
-
-      const explicitRole = el.getAttribute("role");
-      const role =
-        explicitRole ||
-        (tagName === "a"
-          ? "link"
-          : tagName === "button"
-            ? "button"
-            : tagName === "textarea"
-              ? "textbox"
-              : tagName === "select"
-                ? "combobox"
-                : inputType === "checkbox"
-                  ? "checkbox"
-                  : inputType === "radio"
-                    ? "radio"
-                    : inputType === "submit" || inputType === "button"
-                      ? "button"
-                      : "textbox");
-
-      const ariaLabel = el.getAttribute("aria-label") || "";
-      const placeholder = el.getAttribute("placeholder") || "";
-      const innerText = (el.innerText || el.textContent || "").trim().slice(0, 120);
-      const labelText =
-        el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)
-          ? (document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.textContent || "").trim()
-          : "";
-
-      const name = (ariaLabel || labelText || innerText || placeholder || el.getAttribute("name") || "").slice(0, 120);
-      const rawValue =
-        tagName === "input" || tagName === "textarea" || tagName === "select"
-          ? String(el.value ?? "").slice(0, 120)
-          : "";
-
-      results.push({
-        ref,
-        role,
-        name,
-        tagName,
-        inputType,
-        isPassword,
-        value: isPassword ? "[REDACTED]" : rawValue,
-        bbox: {
-          x: Math.round(rect.x),
-          y: Math.round(rect.y),
-          width: Math.round(rect.width),
-          height: Math.round(rect.height),
-        },
-      });
-    }
-
-    return results;
-  }, maxNodes);
-
   const refs = {};
   const lines = [];
+  let nextCounter = 1;
+  let remaining = maxNodes;
 
-  for (const node of rawNodes) {
-    const cleanName = scrubSensitiveText(node.name);
-    const cleanValue = node.isPassword ? "[REDACTED]" : scrubSensitiveText(node.value);
-    const domDigest = computeDomDigest({
-      url: safeUrl,
-      ref: node.ref,
-      role: node.role,
-      name: cleanName,
-      value: cleanValue,
-    });
+  // Support mock pages in unit tests (where page.frames is not defined) and real Playwright pages
+  const frames = typeof page.frames === "function" ? page.frames() : [page];
 
-    refs[node.ref] = {
-      ref: node.ref,
-      role: node.role,
-      name: cleanName,
-      tagName: node.tagName,
-      ...(node.inputType ? { inputType: node.inputType } : {}),
-      isPassword: Boolean(node.isPassword),
-      bbox: node.bbox,
-      domDigest,
-    };
+  for (let frameIndex = 0; frameIndex < frames.length && remaining > 0; frameIndex++) {
+    const frame = frames[frameIndex];
+    const isChildFrame = frameIndex > 0;
 
-    const valueSuffix = cleanValue && node.role === "textbox" ? ` val="${cleanValue.slice(0, 40)}"` : "";
-    lines.push(`- ${node.role} "${cleanName}" [${node.ref}]${valueSuffix}`);
+    let offsetX = 0;
+    let offsetY = 0;
+    if (isChildFrame && typeof frame.frameElement === "function") {
+      try {
+        const elHandle = await frame.frameElement();
+        const box = await elHandle?.boundingBox?.();
+        if (!box || box.width <= 0 || box.height <= 0) {
+          continue; // skip invisible/zero-size iframes (tracking pixels, etc.)
+        }
+        offsetX = box.x;
+        offsetY = box.y;
+      } catch {
+        continue; // detached or inaccessible frame
+      }
+    }
+
+    let extracted;
+    try {
+      const res = await extractFrameNodes(frame, {
+        startCounter: nextCounter,
+        maxNodes: remaining,
+        frameOffsetX: offsetX,
+        frameOffsetY: offsetY,
+      });
+      // Back-compat with simple unit test mocks returning an array directly
+      if (Array.isArray(res)) {
+        extracted = { nodes: res, nextCounter: nextCounter + res.length };
+      } else {
+        extracted = res;
+      }
+    } catch {
+      continue; // skip frames mid-navigation or detached
+    }
+
+    nextCounter = extracted.nextCounter;
+    remaining -= extracted.nodes.length;
+    const frameUrl = typeof frame.url === "function" ? scrubSensitiveText(frame.url()) : safeUrl;
+
+    if (isChildFrame && extracted.nodes.length > 0) {
+      lines.push(`# iframe[${frameIndex}] (${frameUrl.slice(0, 80)})`);
+    }
+
+    for (const node of extracted.nodes) {
+      const cleanName = scrubSensitiveText(node.name);
+      const cleanValue = node.isPassword ? "[REDACTED]" : scrubSensitiveText(node.value);
+      const domDigest = computeDomDigest({
+        url: frameUrl || safeUrl,
+        ref: node.ref,
+        role: node.role,
+        name: cleanName,
+        value: cleanValue,
+      });
+
+      refs[node.ref] = {
+        ref: node.ref,
+        role: node.role,
+        name: cleanName,
+        tagName: node.tagName,
+        ...(node.inputType ? { inputType: node.inputType } : {}),
+        isPassword: Boolean(node.isPassword),
+        bbox: node.bbox,
+        domDigest,
+        frameIndex,
+        frameUrl,
+      };
+
+      const valueSuffix = cleanValue && node.role === "textbox" ? ` val="${cleanValue.slice(0, 40)}"` : "";
+      const indent = isChildFrame ? "  " : "";
+      lines.push(`${indent}- ${node.role} "${cleanName}" [${node.ref}]${valueSuffix}`);
+    }
   }
 
   const pageDigest = createHash("sha256")
