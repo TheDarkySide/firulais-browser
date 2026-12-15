@@ -84,8 +84,7 @@ export const BrowserActionSchema = z.discriminatedUnion("kind", [
 export const CHROMIUM_HAOS_ARGS = Object.freeze([
   "--disable-dev-shm-usage",
   "--disable-gpu",
-  "--no-zygote",
-  "--renderer-process-limit=2",
+  "--renderer-process-limit=4",
   "--js-flags=--max-old-space-size=512",
   "--disable-extensions",
   "--disable-background-networking",
@@ -287,6 +286,17 @@ export function createBrowserManager(config, deps = {}) {
     const pages = typeof context.pages === "function" ? context.pages() : [];
     const page = pages[0] ?? (await context.newPage());
 
+    const attachCrashWatcher = (targetPage) => {
+      if (typeof targetPage?.on === "function") {
+        targetPage.on("crash", () => {
+          if (active && active.page === targetPage) {
+            active.pageCrashed = true;
+          }
+        });
+      }
+    };
+    attachCrashWatcher(page);
+
     // Limit open tabs to 2 to protect 8 GB HAOS RAM
     if (typeof context.on === "function") {
       context.on("page", async (newPage) => {
@@ -306,6 +316,8 @@ export function createBrowserManager(config, deps = {}) {
       status: "active",
       context,
       page,
+      pageCrashed: false,
+      attachCrashWatcher,
       lastRefs: {},
       oauthCapture: null,
       createdAtMs: now,
@@ -337,12 +349,27 @@ export function createBrowserManager(config, deps = {}) {
     return { ok: true, value: { closedSessionId: closing.id } };
   }
 
+  async function ensureHealthyPage() {
+    if (!active) return null;
+    const closed = typeof active.page?.isClosed === "function" && active.page.isClosed();
+    if (active.pageCrashed || closed) {
+      await active.page?.close?.().catch(() => {});
+      const freshPage = await active.context.newPage();
+      active.page = freshPage;
+      active.pageCrashed = false;
+      active.lastRefs = {};
+      active.attachCrashWatcher?.(freshPage);
+    }
+    return active.page;
+  }
+
   async function snapshot(sessionId) {
     if (!active || active.id !== sessionId) {
       return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
     }
     active.lastActiveAtMs = nowFn();
-    const snap = await captureAccessibleSnapshot(active.page);
+    const page = await ensureHealthyPage();
+    const snap = await captureAccessibleSnapshot(page);
     active.lastRefs = snap.refs;
     return {
       ok: true,
@@ -359,7 +386,8 @@ export function createBrowserManager(config, deps = {}) {
       return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
     }
     active.lastActiveAtMs = nowFn();
-    const shot = await captureAnnotatedScreenshot(active.page, {
+    const page = await ensureHealthyPage();
+    const shot = await captureAnnotatedScreenshot(page, {
       highlightRefs,
       refs: active.lastRefs,
     });
@@ -413,7 +441,7 @@ export function createBrowserManager(config, deps = {}) {
     }
 
     active.lastActiveAtMs = nowFn();
-    const { page } = active;
+    const page = await ensureHealthyPage();
 
     switch (action.kind) {
       case "navigate": {
@@ -429,7 +457,18 @@ export function createBrowserManager(config, deps = {}) {
             message: check.reason,
           };
         }
-        await page.goto(check.url, { waitUntil: action.waitUntil, timeout: 25_000 });
+        try {
+          await page.goto(check.url, { waitUntil: action.waitUntil, timeout: 25_000 });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (/Page crashed|Target closed/i.test(msg)) {
+            active.pageCrashed = true;
+            const recoveredPage = await ensureHealthyPage();
+            await recoveredPage.goto(check.url, { waitUntil: action.waitUntil, timeout: 25_000 });
+            return { ok: true, value: { url: recoveredPage.url(), recoveredFromCrash: true } };
+          }
+          throw err;
+        }
         return { ok: true, value: { url: page.url() } };
       }
 
