@@ -48,4 +48,4 @@ jobs:
           push: ${{ github.event_name != 'pull_request' }}
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/firulais-amd64:latest
-            ghcr.io/${{ steps.meta.outputs.owner }}/firulais-amd64:0.1.1
+            ghcr.io/${{ steps.meta.outputs.owner }}/firulais-amd64:0.1.2

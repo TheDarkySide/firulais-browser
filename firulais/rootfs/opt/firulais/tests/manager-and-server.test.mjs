@@ -227,6 +227,14 @@ describe("BrowserManager & HTTP/WS Server Integration", () => {
     expect(otpRes.status).toBe(200);
     expect(deps.getLastPage()._insertedTexts).toEqual(["482910"]);
 
+    // Human operator UI click with bypassHitlPause: true is allowed while agent stays blocked
+    const humanOverrideFill = await fetch(`${base}/v1/sessions/${session.sessionId}/act`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ kind: "fill", ref: "e2", value: "my-pass", bypassHitlPause: true }),
+    });
+    expect(humanOverrideFill.status).toBe(200);
+
     // 6. Auto-sleep does NOT kill paused_hitl session
     nowRef.value += 250_000;
     const pausedTick = await manager.tickIdle();

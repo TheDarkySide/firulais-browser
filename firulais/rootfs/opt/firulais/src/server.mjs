@@ -197,9 +197,10 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
           return;
         }
 
-        if (subRoute === "act" && method === "POST") {
+        if (subRoute === "act" && !subAction && method === "POST") {
           const body = await readJsonBody(req);
-          const result = await browserManager.act(sessionId, body);
+          const bypassHitlPause = body?.bypassHitlPause === true;
+          const result = await browserManager.act(sessionId, body, { bypassHitlPause });
           if (!result.ok) {
             sendJson(res, result.status, { ok: false, error: { code: result.code, message: result.message } });
             return;
