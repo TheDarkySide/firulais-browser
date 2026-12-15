@@ -3,8 +3,7 @@ version: "0.1.0"
 slug: "firulais"
 description: "Your loyal Home Assistant AI browser that fetches the web for you — Playwright + KasmVNC with Zero-Trust auth, Anti-SSRF and auto-sleep."
 url: "https://github.com/TheDarkySide/haos-firulais"
-# Uncomment after first GitHub Actions build & making the GHCR package public:
-# image: "ghcr.io/thedarkyside/firulais-{arch}"
+image: "ghcr.io/thedarkyside/firulais-{arch}"
 arch:
   - amd64
 startup: application
