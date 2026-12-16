@@ -158,7 +158,7 @@ export const CHROMIUM_HAOS_ARGS = Object.freeze([
   "--disable-extensions",
   "--disable-background-networking",
   "--disable-blink-features=AutomationControlled",
-  "--disable-features=WebAuthenticationCableV2Support,WebAuthenticationRemoteDesktopSupport",
+  "--disable-features=WebAuthenticationCableV2Support,WebAuthenticationRemoteDesktopSupport,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable",
   "--mute-audio",
   "--no-first-run",
   "--no-default-browser-check",

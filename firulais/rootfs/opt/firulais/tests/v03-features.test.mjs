@@ -250,6 +250,7 @@ describe("Firulais v0.3.0 features (diff, read, hit-test, batch, auto-dialog)", 
 
   it("includes anti-automation hygiene and prunes Chromium cache bloat without touching cookies", async () => {
     expect(CHROMIUM_HAOS_ARGS).toContain("--disable-blink-features=AutomationControlled");
+    expect(CHROMIUM_HAOS_ARGS.some((a) => a.includes("HttpsUpgrades"))).toBe(true);
 
     // Verify navigator.webdriver neutralization
     const prevNav = globalThis.navigator;
