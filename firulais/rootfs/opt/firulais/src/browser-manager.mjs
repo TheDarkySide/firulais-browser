@@ -115,6 +115,41 @@ export const BatchActionsSchema = z.object({
   includeSnapshot: z.boolean().default(true),
 });
 
+export const UploadFileSchema = z.object({
+  ref: ElementRefSchema,
+  filename: z.string().min(1).max(180),
+  mimeType: z.string().min(1).max(120).default("application/octet-stream"),
+  // Up to 10 MB decoded (~13.4 MB base64)
+  base64Data: z.string().min(1).max(14_000_000),
+});
+
+const MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024;
+const MAX_STORED_DOWNLOADS = 5;
+
+function sanitizeDownloadFilename(rawName) {
+  const base = path.basename(String(rawName || "download.bin"));
+  const cleaned = base.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "");
+  return (cleaned || "download.bin").slice(0, 120);
+}
+
+function guessMimeFromFilename(filename) {
+  const ext = path.extname(filename).toLowerCase();
+  const map = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".csv": "text/csv; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".json": "application/json",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".zip": "application/zip",
+  };
+  return map[ext] || "application/octet-stream";
+}
+
 export const CHROMIUM_HAOS_ARGS = Object.freeze([
   "--disable-dev-shm-usage",
   "--disable-gpu",
@@ -555,6 +590,44 @@ export function createBrowserManager(config, deps = {}) {
             ];
           }
         });
+        // Capture browser downloads into a bounded per-session tmp directory (max 15 MB, rolling 5 files)
+        targetPage.on("download", async (download) => {
+          if (!active) return;
+          const sessionRef = active;
+          const dlId = `dl_${randomUUID().slice(0, 10)}`;
+          const safeName = sanitizeDownloadFilename(
+            typeof download.suggestedFilename === "function" ? download.suggestedFilename() : "file.bin"
+          );
+          const sessionDlDir = path.join(config.downloadsDir, sessionRef.id);
+          const targetPath = path.join(sessionDlDir, `${dlId}-${safeName}`);
+          try {
+            await fsOps.mkdir(sessionDlDir, { recursive: true });
+            await download.saveAs(targetPath);
+            const stat = await fsOps.stat(targetPath);
+            if (stat.size > MAX_DOWNLOAD_BYTES) {
+              await fsOps.rm(targetPath, { force: true }).catch(() => {});
+              return;
+            }
+            const record = {
+              downloadId: dlId,
+              filename: safeName,
+              mimeType: guessMimeFromFilename(safeName),
+              sizeBytes: stat.size,
+              filePath: targetPath,
+              url: scrubSensitiveText(typeof download.url === "function" ? download.url() : ""),
+              downloadedAtIso: new Date(nowFn()).toISOString(),
+            };
+            sessionRef.downloads = [...(sessionRef.downloads || []), record];
+            while (sessionRef.downloads.length > MAX_STORED_DOWNLOADS) {
+              const evicted = sessionRef.downloads.shift();
+              if (evicted?.filePath) {
+                await fsOps.rm(evicted.filePath, { force: true }).catch(() => {});
+              }
+            }
+          } catch {
+            await fsOps.rm(targetPath, { force: true }).catch(() => {});
+          }
+        });
         targetPage.on("close", () => {
           if (!active || active.page !== targetPage) return;
           const remaining =
@@ -615,6 +688,7 @@ export function createBrowserManager(config, deps = {}) {
       lastRefs: {},
       lastSnapshot: null,
       recentDialogs: [],
+      downloads: [],
       oauthCapture: null,
       createdAtMs: now,
       lastActiveAtMs: now,
@@ -649,6 +723,7 @@ export function createBrowserManager(config, deps = {}) {
     } else if (closing.mode === "persistent") {
       await pruneProfileCaches(closing.userDataDir, fsOps).catch(() => {});
     }
+    await fsOps.rm(path.join(config.downloadsDir, closing.id), { recursive: true, force: true }).catch(() => {});
     return { ok: true, value: { closedSessionId: closing.id } };
   }
 
@@ -725,7 +800,9 @@ export function createBrowserManager(config, deps = {}) {
         if (typeof document === "undefined" || typeof document.querySelector !== "function") {
           return { status: "skip" };
         }
-        const el = document.querySelector(`[data-firulais-ref="${targetRef}"]`);
+        const el =
+          (window.__firulaisRefs && window.__firulaisRefs[targetRef]) ||
+          document.querySelector(`[data-firulais-ref="${targetRef}"]`);
         if (!el) return { status: "not_found" };
 
         const disabled =
@@ -746,8 +823,17 @@ export function createBrowserManager(config, deps = {}) {
         }
         const cx = rect.left + rect.width / 2;
         const cy = rect.top + rect.height / 2;
-        if (typeof document.elementFromPoint === "function") {
-          const hit = document.elementFromPoint(cx, cy);
+        const root = typeof el.getRootNode === "function" ? el.getRootNode() : document;
+        const hitTestFn = typeof root?.elementFromPoint === "function" ? root : document;
+        if (typeof hitTestFn.elementFromPoint === "function") {
+          let hit = hitTestFn.elementFromPoint(cx, cy);
+          // Pierce nested shadow hosts down to deepest element at (cx, cy)
+          let guard = 0;
+          while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && guard++ < 8) {
+            const inner = hit.shadowRoot.elementFromPoint(cx, cy);
+            if (!inner || inner === hit) break;
+            hit = inner;
+          }
           if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
             const blockerTag = hit.tagName ? hit.tagName.toLowerCase() : "element";
             const blockerRole = hit.getAttribute?.("role") || "";
@@ -915,6 +1001,27 @@ export function createBrowserManager(config, deps = {}) {
       return targetFrame.locator(`[data-firulais-ref="${ref}"]`).first();
     };
 
+    const withTargetHandle = async (ref, fn) => {
+      const meta = active.lastRefs?.[ref];
+      const targetFrame = resolveRefFrame(ref);
+      if (meta?.inShadowDom && typeof targetFrame.evaluateHandle === "function") {
+        const jsHandle = await targetFrame.evaluateHandle(
+          (targetRef) => (window.__firulaisRefs ? window.__firulaisRefs[targetRef] || null : null),
+          ref
+        );
+        const elHandle = typeof jsHandle?.asElement === "function" ? jsHandle.asElement() : null;
+        if (elHandle) {
+          try {
+            return await fn(elHandle);
+          } finally {
+            await jsHandle.dispose?.().catch(() => {});
+          }
+        }
+        await jsHandle?.dispose?.().catch(() => {});
+      }
+      return fn(resolveRefTarget(ref));
+    };
+
     switch (action.kind) {
       case "navigate": {
         const check = await validateNavigationUrl(action.url, {
@@ -950,14 +1057,14 @@ export function createBrowserManager(config, deps = {}) {
         if (!preflight.ok) {
           return preflight;
         }
-        const locator = resolveRefTarget(action.ref);
-        await locator.click({ button: action.button, timeout: 10_000 });
+        await withTargetHandle(action.ref, (target) =>
+          target.click({ button: action.button, timeout: 10_000 })
+        );
         return { ok: true, value: { url: page.url() } };
       }
 
       case "fill": {
-        const locator = resolveRefTarget(action.ref);
-        await locator.fill(action.value, { timeout: 10_000 });
+        await withTargetHandle(action.ref, (target) => target.fill(action.value, { timeout: 10_000 }));
         if (action.submit) {
           await page.keyboard.press("Enter");
         }
@@ -975,8 +1082,9 @@ export function createBrowserManager(config, deps = {}) {
       }
 
       case "select": {
-        const locator = resolveRefTarget(action.ref);
-        await locator.selectOption(action.values, { timeout: 10_000 });
+        await withTargetHandle(action.ref, (target) =>
+          target.selectOption(action.values, { timeout: 10_000 })
+        );
         return { ok: true, value: { url: page.url() } };
       }
 
@@ -1069,6 +1177,108 @@ export function createBrowserManager(config, deps = {}) {
         snapshot: postSnapshot,
       },
     };
+  }
+
+  function listDownloads(sessionId) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    const items = (active.downloads || []).map(({ filePath: _hidden, ...meta }) => meta);
+    return {
+      ok: true,
+      value: {
+        sessionId,
+        downloads: items,
+      },
+    };
+  }
+
+  async function getDownload(sessionId, downloadId) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    const match = (active.downloads || []).find((d) => d.downloadId === downloadId);
+    if (!match) {
+      return { ok: false, status: 404, code: "DOWNLOAD_NOT_FOUND", message: "Download not found" };
+    }
+    try {
+      const buf = await fsOps.readFile(match.filePath);
+      const { filePath: _hidden, ...meta } = match;
+      return {
+        ok: true,
+        value: {
+          ...meta,
+          base64Data: buf.toString("base64"),
+          buffer: buf,
+        },
+      };
+    } catch {
+      return { ok: false, status: 404, code: "DOWNLOAD_MISSING", message: "Download file no longer exists" };
+    }
+  }
+
+  async function uploadFile(sessionId, rawInput, { bypassHitlPause = false } = {}) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    if (active.status === "paused_hitl" && !bypassHitlPause) {
+      return {
+        ok: false,
+        status: 409,
+        code: "SESSION_PAUSED_HITL",
+        message: "Session is paused for HITL/human takeover",
+      };
+    }
+    const parsed = UploadFileSchema.safeParse(rawInput);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_UPLOAD",
+        message: parsed.error.issues.map((i) => i.message).join("; "),
+      };
+    }
+
+    const { ref, filename, mimeType, base64Data } = parsed.data;
+    const buffer = Buffer.from(base64Data, "base64");
+    if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_UPLOAD_SIZE",
+        message: "Decoded file must be between 1 byte and 10 MB",
+      };
+    }
+
+    active.lastActiveAtMs = nowFn();
+    const page = await ensureHealthyPage();
+    const safeName = sanitizeDownloadFilename(filename);
+    const meta = active.lastRefs?.[ref];
+    const frames = typeof page.frames === "function" ? page.frames() : [page];
+    const targetFrame =
+      meta && typeof meta.frameIndex === "number" && frames[meta.frameIndex] ? frames[meta.frameIndex] : page;
+
+    const filePayload = { name: safeName, mimeType, buffer };
+    if (meta?.inShadowDom && typeof targetFrame.evaluateHandle === "function") {
+      const jsHandle = await targetFrame.evaluateHandle(
+        (targetRef) => (window.__firulaisRefs ? window.__firulaisRefs[targetRef] || null : null),
+        ref
+      );
+      const elHandle = typeof jsHandle?.asElement === "function" ? jsHandle.asElement() : null;
+      if (elHandle && typeof elHandle.setInputFiles === "function") {
+        try {
+          await elHandle.setInputFiles(filePayload);
+        } finally {
+          await jsHandle.dispose?.().catch(() => {});
+        }
+        return { ok: true, value: { ref, filename: safeName, sizeBytes: buffer.length, url: page.url() } };
+      }
+      await jsHandle?.dispose?.().catch(() => {});
+    }
+
+    const locator = targetFrame.locator(`[data-firulais-ref="${ref}"]`).first();
+    await locator.setInputFiles(filePayload);
+    return { ok: true, value: { ref, filename: safeName, sizeBytes: buffer.length, url: page.url() } };
   }
 
   async function pause(sessionId) {
@@ -1416,6 +1626,9 @@ export function createBrowserManager(config, deps = {}) {
     screenshot,
     act,
     batch,
+    listDownloads,
+    getDownload,
+    uploadFile,
     pause,
     resume,
     armOAuthCapture,

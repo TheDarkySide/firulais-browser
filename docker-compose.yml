@@ -14,6 +14,7 @@ services:
       MAX_RAM_MB: "${MAX_RAM_MB:-1250}"
       IDLE_SLEEP_SEC: "${IDLE_SLEEP_SEC:-180}"
       EPHEMERAL_TTL_SEC: "${EPHEMERAL_TTL_SEC:-900}"
+      ENABLE_STANDALONE_UI: "${ENABLE_STANDALONE_UI:-true}"
     volumes:
       - ./data/profiles:/data/profiles
     shm_size: "256m"

@@ -58,24 +58,50 @@ async function extractFrameNodes(frame, { startCounter, maxNodes, frameOffsetX =
       document.querySelectorAll("[data-firulais-ref]").forEach((el) => {
         el.removeAttribute("data-firulais-ref");
       });
+      window.__firulaisRefs = Object.create(null);
 
-      const elements = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
+      // Recursively collect interactive elements across Light DOM + open Shadow DOM trees
+      // (Home Assistant Lit, Salesforce LWC, SAP Fiori, Material Web, Shoelace, etc.)
+      const seen = new Set();
+      const collected = [];
+      const walkRoot = (root, inShadow, depth) => {
+        if (!root || depth > 8 || collected.length >= limit * 3) return;
+        const matches = root.querySelectorAll ? root.querySelectorAll(INTERACTIVE_SELECTOR) : [];
+        for (const el of matches) {
+          if (!seen.has(el)) {
+            seen.add(el);
+            collected.push({ el, inShadow });
+          }
+        }
+        const allNodes = root.querySelectorAll ? root.querySelectorAll("*") : [];
+        for (const host of allNodes) {
+          if (host.shadowRoot) {
+            walkRoot(host.shadowRoot, true, depth + 1);
+          }
+        }
+      };
+      walkRoot(document, false, 0);
+
       const results = [];
       let counter = start;
 
-      for (const el of elements) {
+      for (const { el, inShadow } of collected) {
         if (results.length >= limit) break;
-        const style = window.getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
-          continue;
-        }
-
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) continue;
-
         const tagName = el.tagName.toLowerCase();
         const inputType = tagName === "input" ? (el.getAttribute("type") || "text").toLowerCase() : undefined;
         if (inputType === "hidden") continue;
+
+        const style = window.getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        // File inputs are frequently styled visually hidden (0x0 / opacity:0) behind a custom Upload button;
+        // still expose them so agents can attach files cleanly via POST /upload.
+        const isFileInput = tagName === "input" && inputType === "file";
+        if (!isFileInput) {
+          if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
+            continue;
+          }
+          if (rect.width <= 0 || rect.height <= 0) continue;
+        }
 
         const isPassword =
           inputType === "password" ||
@@ -85,34 +111,39 @@ async function extractFrameNodes(frame, { startCounter, maxNodes, frameOffsetX =
           (el.getAttribute("aria-disabled") || "").toLowerCase() === "true";
 
         const ref = `e${counter++}`;
-        el.setAttribute("data-firulais-ref", ref);
+        window.__firulaisRefs[ref] = el;
+        if (!inShadow) {
+          el.setAttribute("data-firulais-ref", ref);
+        }
 
         const explicitRole = el.getAttribute("role");
         const role =
           explicitRole ||
-          (tagName === "a"
-            ? "link"
-            : tagName === "button"
-              ? "button"
-              : tagName === "textarea"
-                ? "textbox"
-                : tagName === "select"
-                  ? "combobox"
-                  : inputType === "checkbox"
-                    ? "checkbox"
-                    : inputType === "radio"
-                      ? "radio"
-                      : inputType === "submit" || inputType === "button"
-                        ? "button"
-                        : "textbox");
+          (isFileInput
+            ? "file_input"
+            : tagName === "a"
+              ? "link"
+              : tagName === "button"
+                ? "button"
+                : tagName === "textarea"
+                  ? "textbox"
+                  : tagName === "select"
+                    ? "combobox"
+                    : inputType === "checkbox"
+                      ? "checkbox"
+                      : inputType === "radio"
+                        ? "radio"
+                        : inputType === "submit" || inputType === "button"
+                          ? "button"
+                          : "textbox");
 
         const ariaLabel = el.getAttribute("aria-label") || "";
         const placeholder = el.getAttribute("placeholder") || "";
         const innerText = (el.innerText || el.textContent || "").trim().slice(0, 120);
-        const labelText =
-          el.id && document.querySelector(`label[for="${CSS.escape(el.id)}"]`)
-            ? (document.querySelector(`label[for="${CSS.escape(el.id)}"]`)?.textContent || "").trim()
-            : "";
+        const rootNode = typeof el.getRootNode === "function" ? el.getRootNode() : document;
+        const labelEl =
+          el.id && rootNode?.querySelector ? rootNode.querySelector(`label[for="${CSS.escape(el.id)}"]`) : null;
+        const labelText = labelEl ? (labelEl.textContent || "").trim() : "";
 
         const name = (ariaLabel || labelText || innerText || placeholder || el.getAttribute("name") || "").slice(0, 120);
         const rawValue =
@@ -128,6 +159,7 @@ async function extractFrameNodes(frame, { startCounter, maxNodes, frameOffsetX =
           inputType,
           isPassword,
           isDisabled,
+          inShadowDom: inShadow,
           value: isPassword ? "[REDACTED]" : rawValue,
           bbox: {
             x: Math.round(rect.x + offsetX),
@@ -230,6 +262,7 @@ export async function captureAccessibleSnapshot(page, { maxNodes = 250 } = {}) {
         ...(node.inputType ? { inputType: node.inputType } : {}),
         isPassword: Boolean(node.isPassword),
         isDisabled: Boolean(node.isDisabled),
+        ...(node.inShadowDom ? { inShadowDom: true } : {}),
         bbox: node.bbox,
         domDigest,
         frameIndex,
@@ -238,8 +271,68 @@ export async function captureAccessibleSnapshot(page, { maxNodes = 250 } = {}) {
 
       const valueSuffix = cleanValue && node.role === "textbox" ? ` val="${cleanValue.slice(0, 40)}"` : "";
       const disabledSuffix = node.isDisabled ? " (disabled)" : "";
+      const shadowSuffix = node.inShadowDom ? " (shadow)" : "";
       const indent = isChildFrame ? "  " : "";
-      lines.push(`${indent}- ${node.role} "${cleanName}" [${node.ref}]${valueSuffix}${disabledSuffix}`);
+      lines.push(
+        `${indent}- ${node.role} "${cleanName}" [${node.ref}]${valueSuffix}${disabledSuffix}${shadowSuffix}`
+      );
+    }
+  }
+
+  // Fallback for closed Shadow DOM / custom canvas accessibility trees via native CDP AXTree
+  if (Object.keys(refs).length === 0 && typeof page.context === "function") {
+    try {
+      const ctx = page.context();
+      if (typeof ctx?.newCDPSession === "function") {
+        const cdp = await ctx.newCDPSession(page);
+        try {
+          const axRes = await cdp.send("Accessibility.getFullAXTree");
+          const INTERACTIVE_ROLES = new Set([
+            "button",
+            "link",
+            "textbox",
+            "searchbox",
+            "checkbox",
+            "radio",
+            "switch",
+            "combobox",
+            "tab",
+            "menuitem",
+          ]);
+          for (const axNode of axRes?.nodes || []) {
+            if (Object.keys(refs).length >= maxNodes) break;
+            if (axNode.ignored) continue;
+            const role = String(axNode.role?.value || "").toLowerCase();
+            if (!INTERACTIVE_ROLES.has(role)) continue;
+            const cleanName = scrubSensitiveText(String(axNode.name?.value || "")).slice(0, 120);
+            if (!cleanName) continue;
+            const isDisabled = Boolean(
+              (axNode.properties || []).find((p) => p.name === "disabled" && p.value?.value === true)
+            );
+            const ref = `e${nextCounter++}`;
+            const domDigest = computeDomDigest({ url: safeUrl, ref, role, name: cleanName, value: "" });
+            refs[ref] = {
+              ref,
+              role,
+              name: cleanName,
+              tagName: role,
+              isPassword: false,
+              isDisabled,
+              inShadowDom: true,
+              backendDOMNodeId: axNode.backendDOMNodeId ?? null,
+              bbox: null,
+              domDigest,
+              frameIndex: 0,
+              frameUrl: safeUrl,
+            };
+            lines.push(`- ${role} "${cleanName}" [${ref}]${isDisabled ? " (disabled)" : ""} (ax)`);
+          }
+        } finally {
+          await cdp.detach?.().catch(() => {});
+        }
+      }
+    } catch {
+      // ignore if CDP AXTree unavailable
     }
   }
 

@@ -13,12 +13,14 @@ if [[ -f "${OPTIONS_FILE}" ]]; then
   export MAX_RAM_MB="${MAX_RAM_MB:-$(jq -r '.max_ram_mb // 1250' "${OPTIONS_FILE}")}"
   export IDLE_SLEEP_SEC="${IDLE_SLEEP_SEC:-$(jq -r '.idle_sleep_sec // 180' "${OPTIONS_FILE}")}"
   export EPHEMERAL_TTL_SEC="${EPHEMERAL_TTL_SEC:-$(jq -r '.ephemeral_ttl_sec // 900' "${OPTIONS_FILE}")}"
+  export ENABLE_STANDALONE_UI="${ENABLE_STANDALONE_UI:-$(jq -r '.enable_standalone_ui // false' "${OPTIONS_FILE}")}"
 fi
 
 export AUTH_MODE="${AUTH_MODE:-bearer_token}"
 export MAX_RAM_MB="${MAX_RAM_MB:-1250}"
 export IDLE_SLEEP_SEC="${IDLE_SLEEP_SEC:-180}"
 export EPHEMERAL_TTL_SEC="${EPHEMERAL_TTL_SEC:-900}"
+export ENABLE_STANDALONE_UI="${ENABLE_STANDALONE_UI:-false}"
 
 export PORT="${PORT:-8787}"
 export XVNC_HOST="${XVNC_HOST:-127.0.0.1}"

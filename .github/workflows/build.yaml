@@ -1,4 +1,4 @@
-name: Build & Publish Firulais Browser (Docker + HAOS)
+name: Build & Publish Firulais Browser (Docker Multi-Arch + HAOS)
 
 on:
   push:
@@ -25,18 +25,18 @@ jobs:
       - run: npm install --ignore-scripts
       - run: npm test
 
-  build-docker:
+  build-haos-amd64:
     needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
       - name: Compute image metadata
         id: meta
         run: |
           echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
           ADDON_VERSION=$(grep -E '^version:' firulais/config.yaml | head -n1 | sed -E 's/^version:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/')
           echo "version=${ADDON_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Resolved version=${ADDON_VERSION}"
       - name: Log in to GitHub Container Registry
         if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -44,14 +44,56 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and push amd64 image
+      - name: Build and push HAOS amd64 image
         uses: docker/build-push-action@v6
         with:
           context: ./firulais
           platforms: linux/amd64
           push: ${{ github.event_name != 'pull_request' }}
+          cache-from: type=gha,scope=firulais-amd64
+          cache-to: type=gha,mode=max,scope=firulais-amd64
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/firulais-amd64:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/firulais-amd64:${{ steps.meta.outputs.version }}
+
+  build-multiarch-and-arm64:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Compute image metadata
+        id: meta
+        run: |
+          echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          ADDON_VERSION=$(grep -E '^version:' firulais/config.yaml | head -n1 | sed -E 's/^version:[[:space:]]*"?([^"]+)"?[[:space:]]*$/\1/')
+          echo "version=${ADDON_VERSION}" >> "$GITHUB_OUTPUT"
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push generic multi-arch image (amd64 + arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./firulais
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          cache-from: type=gha,scope=firulais-multiarch
+          cache-to: type=gha,mode=max,scope=firulais-multiarch
           tags: |
             ghcr.io/${{ steps.meta.outputs.owner }}/firulais-browser:latest
             ghcr.io/${{ steps.meta.outputs.owner }}/firulais-browser:${{ steps.meta.outputs.version }}
-            ghcr.io/${{ steps.meta.outputs.owner }}/firulais-amd64:latest
-            ghcr.io/${{ steps.meta.outputs.owner }}/firulais-amd64:${{ steps.meta.outputs.version }}
+      - name: Build and push HAOS aarch64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./firulais
+          platforms: linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          cache-from: type=gha,scope=firulais-multiarch
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/firulais-aarch64:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/firulais-aarch64:${{ steps.meta.outputs.version }}

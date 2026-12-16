@@ -1,3 +1,5 @@
+import os from "node:os";
+import path from "node:path";
 import { z } from "zod";
 
 const BoolEnvSchema = z
@@ -25,6 +27,10 @@ const RawConfigSchema = z
     XVNC_HOST: z.string().min(1).default("127.0.0.1"),
     XVNC_PORT: z.coerce.number().int().min(1).max(65535).default(6900),
     PROFILES_DIR: z.string().min(1).default("/data/profiles"),
+    DOWNLOADS_DIR: z
+      .string()
+      .min(1)
+      .default(path.join(os.tmpdir(), "firulais-downloads")),
     AUTH_MODE: z.enum(["cloudflare_access", "bearer_token"]).default("bearer_token"),
     CF_TEAM_DOMAIN: OptionalNonEmptyString,
     CF_AUD: OptionalNonEmptyString,
@@ -33,6 +39,7 @@ const RawConfigSchema = z
     IDLE_SLEEP_SEC: z.coerce.number().int().min(60).max(3600).default(180),
     EPHEMERAL_TTL_SEC: z.coerce.number().int().min(60).max(3600).default(900),
     ALLOW_PRIVATE_NETWORK: BoolEnvSchema,
+    ENABLE_STANDALONE_UI: BoolEnvSchema,
   })
   .superRefine((data, ctx) => {
     if (data.AUTH_MODE === "cloudflare_access") {
@@ -96,6 +103,7 @@ export function loadConfig(env = process.env) {
     xvncHost: parsed.XVNC_HOST,
     xvncPort: parsed.XVNC_PORT,
     profilesDir: parsed.PROFILES_DIR,
+    downloadsDir: parsed.DOWNLOADS_DIR,
     authMode: parsed.AUTH_MODE,
     cfTeamDomain: normalizedTeamDomain,
     cfAud: parsed.CF_AUD,
@@ -104,5 +112,6 @@ export function loadConfig(env = process.env) {
     idleSleepSec: parsed.IDLE_SLEEP_SEC,
     ephemeralTtlSec: parsed.EPHEMERAL_TTL_SEC,
     allowPrivateNetwork: parsed.ALLOW_PRIVATE_NETWORK,
+    enableStandaloneUi: parsed.ENABLE_STANDALONE_UI,
   });
 }

@@ -1,6 +1,7 @@
 ARG BUILD_FROM=mcr.microsoft.com/playwright:v1.66.0-noble
 FROM ${BUILD_FROM}
 
+ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -12,14 +13,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xauth \
     ssl-cert \
     fonts-noto-color-emoji \
+  && ARCH="${TARGETARCH:-amd64}" \
   && curl -fsSL -o /tmp/kasmvnc.deb \
-    "https://github.com/kasmtech/KasmVNC/releases/download/v1.3.3/kasmvncserver_noble_1.3.3_amd64.deb" \
+    "https://github.com/kasmtech/KasmVNC/releases/download/v1.3.3/kasmvncserver_noble_1.3.3_${ARCH}.deb" \
   && apt-get install -y --no-install-recommends /tmp/kasmvnc.deb \
   && rm -rf /tmp/kasmvnc.deb /var/lib/apt/lists/* \
   && useradd -m -u 10001 -s /bin/bash firulais \
   && usermod -a -G ssl-cert firulais
 
 COPY rootfs/ /
+COPY icon.png /opt/firulais/assets/firulais-icon.png
 COPY run.sh /run.sh
 
 RUN chmod +x /run.sh \

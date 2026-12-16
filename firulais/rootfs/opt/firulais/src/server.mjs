@@ -1,3 +1,4 @@
+import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -5,10 +6,16 @@ import WebSocket, { WebSocketServer } from "ws";
 import { loadConfig } from "./config.mjs";
 import { createAuthenticator } from "./auth.mjs";
 import { createBrowserManager } from "./browser-manager.mjs";
+import { renderStandaloneUiHtml } from "./standalone-ui.mjs";
 
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MB
+const MAX_UPLOAD_BODY_BYTES = 15 * 1024 * 1024; // 15 MB for base64 file uploads
 const RFB_KEY_EVENT = 4;
 const RFB_POINTER_EVENT = 5;
+const ICON_CANDIDATE_PATHS = [
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../assets/firulais-icon.png"),
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../icon.png"),
+];
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload);
@@ -20,14 +27,14 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-async function readJsonBody(req) {
+async function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
 
     req.on("data", (chunk) => {
       total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         reject(Object.assign(new Error("Payload too large"), { status: 413, code: "PAYLOAD_TOO_LARGE" }));
         req.destroy();
         return;
@@ -90,6 +97,36 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
       // Minimal unauthenticated liveness probe
       if (method === "GET" && pathname === "/health") {
         sendJson(res, 200, { ok: true, service: "firulais" });
+        return;
+      }
+
+      // Optional Standalone Live Touch Canvas UI (disabled by default; ENABLE_STANDALONE_UI=true)
+      if (resolvedConfig.enableStandaloneUi && method === "GET" && pathname === "/") {
+        const html = renderStandaloneUiHtml({ authMode: resolvedConfig.authMode });
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        });
+        res.end(html);
+        return;
+      }
+
+      if (resolvedConfig.enableStandaloneUi && method === "GET" && pathname === "/firulais-icon.png") {
+        for (const p of ICON_CANDIDATE_PATHS) {
+          try {
+            const img = await fs.readFile(p);
+            res.writeHead(200, {
+              "content-type": "image/png",
+              "cache-control": "public, max-age=86400",
+            });
+            res.end(img);
+            return;
+          } catch {
+            // try next candidate
+          }
+        }
+        sendJson(res, 404, { ok: false, error: { code: "NOT_FOUND", message: "Icon not found" } });
         return;
       }
 
@@ -225,6 +262,50 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
           const body = await readJsonBody(req);
           const bypassHitlPause = body?.bypassHitlPause === true;
           const result = await browserManager.batch(sessionId, body, { bypassHitlPause });
+          if (!result.ok) {
+            sendJson(res, result.status, { ok: false, error: { code: result.code, message: result.message } });
+            return;
+          }
+          sendJson(res, 200, { ok: true, value: result.value });
+          return;
+        }
+
+        if (subRoute === "downloads" && !subAction && method === "GET") {
+          const result = browserManager.listDownloads(sessionId);
+          if (!result.ok) {
+            sendJson(res, result.status, { ok: false, error: { code: result.code, message: result.message } });
+            return;
+          }
+          sendJson(res, 200, { ok: true, value: result.value });
+          return;
+        }
+
+        if (subRoute === "downloads" && subAction && method === "GET") {
+          const dlId = decodeURIComponent(subAction);
+          const result = await browserManager.getDownload(sessionId, dlId);
+          if (!result.ok) {
+            sendJson(res, result.status, { ok: false, error: { code: result.code, message: result.message } });
+            return;
+          }
+          if (urlObj.searchParams.get("raw") === "1") {
+            res.writeHead(200, {
+              "content-type": result.value.mimeType || "application/octet-stream",
+              "content-disposition": `attachment; filename="${result.value.filename}"`,
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            });
+            res.end(result.value.buffer);
+            return;
+          }
+          const { buffer: _buf, ...jsonPayload } = result.value;
+          sendJson(res, 200, { ok: true, value: jsonPayload });
+          return;
+        }
+
+        if (subRoute === "upload" && !subAction && method === "POST") {
+          const body = await readJsonBody(req, MAX_UPLOAD_BODY_BYTES);
+          const bypassHitlPause = body?.bypassHitlPause === true;
+          const result = await browserManager.uploadFile(sessionId, body, { bypassHitlPause });
           if (!result.ok) {
             sendJson(res, result.status, { ok: false, error: { code: result.code, message: result.message } });
             return;
