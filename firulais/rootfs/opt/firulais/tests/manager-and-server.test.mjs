@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 import { createAuthenticator } from "../src/auth.mjs";
-import { createBrowserManager } from "../src/browser-manager.mjs";
+import { createBrowserManager, disableWebAuthnInCloudBrowser } from "../src/browser-manager.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { createApp } from "../src/server.mjs";
 
@@ -617,5 +617,92 @@ describe("BrowserManager & HTTP/WS Server Integration", () => {
     expect(manager.getSession(created.value.sessionId).currentUrl).toBe("https://example.com");
 
     await manager.shutdown();
+  });
+
+  it("disables WebAuthn/Passkeys via context.addInitScript and enables CDP mobile emulation on mobile viewports", async () => {
+    const page = createFakePage();
+    page.setViewportSize = vi.fn(async () => {});
+    const initScripts = [];
+    const cdpCalls = [];
+    const cdpSession = {
+      send: vi.fn(async (method, params) => {
+        cdpCalls.push({ method, params });
+      }),
+      detach: vi.fn(async () => {}),
+    };
+
+    const deps = createFakeDeps({ ramMb: 300 });
+    deps.chromium.launchPersistentContext = async () => ({
+      addInitScript: vi.fn(async (fn) => {
+        initScripts.push(fn);
+      }),
+      route: vi.fn(async () => {}),
+      pages: () => [page],
+      newPage: async () => page,
+      newCDPSession: vi.fn(async () => cdpSession),
+      storageState: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+    });
+
+    const config = loadConfig({
+      AUTH_MODE: "bearer_token",
+      BEARER_TOKEN: "test-firulais-bearer-secret-9999",
+    });
+    const manager = createBrowserManager(config, deps);
+    const created = await manager.createSession({ mode: "ephemeral" });
+    expect(created.ok).toBe(true);
+    expect(initScripts).toContain(disableWebAuthnInCloudBrowser);
+
+    // Switch to Mobile (390x844) -> enables CDP mobile + touch emulation for desktop zoom-to-fit
+    const mob = await manager.setViewport(created.value.sessionId, { width: 390, height: 844, preset: "mobile" });
+    expect(mob.ok).toBe(true);
+    expect(cdpCalls).toContainEqual({
+      method: "Emulation.setDeviceMetricsOverride",
+      params: { width: 390, height: 844, deviceScaleFactor: 1, mobile: true, screenWidth: 390, screenHeight: 844 },
+    });
+    expect(cdpCalls).toContainEqual({
+      method: "Emulation.setTouchEmulationEnabled",
+      params: { enabled: true, maxTouchPoints: 5 },
+    });
+
+    // Switch back to Desktop (1280x800) -> clears mobile emulation
+    const desk = await manager.setViewport(created.value.sessionId, { width: 1280, height: 800, preset: "desktop" });
+    expect(desk.ok).toBe(true);
+    expect(cdpCalls).toContainEqual({
+      method: "Emulation.setDeviceMetricsOverride",
+      params: { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false, screenWidth: 1280, screenHeight: 800 },
+    });
+
+    // Verify disableWebAuthnInCloudBrowser neutralizes window.PublicKeyCredential & rejects publicKey calls
+    const prevWindow = globalThis.window;
+    const prevNav = globalThis.navigator;
+    const origGet = vi.fn(async () => ({ id: "pw" }));
+    const fakeWindow = { PublicKeyCredential: function FakePKC() {} };
+    const fakeCredentials = { get: origGet, create: vi.fn(async () => ({ id: "created" })) };
+    Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "navigator", {
+      value: { credentials: fakeCredentials },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      disableWebAuthnInCloudBrowser();
+      expect(fakeWindow.PublicKeyCredential).toBeUndefined();
+      await expect(fakeCredentials.get({ publicKey: { challenge: new Uint8Array([1]) } })).rejects.toMatchObject({
+        name: "NotSupportedError",
+      });
+      await expect(fakeCredentials.create({ publicKey: { challenge: new Uint8Array([1]) } })).rejects.toMatchObject({
+        name: "NotSupportedError",
+      });
+      // Non-WebAuthn credential requests pass through untouched
+      await expect(fakeCredentials.get({ password: true })).resolves.toEqual({ id: "pw" });
+      expect(origGet).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true, writable: true });
+    }
+
+    await manager.shutdown();
+    expect(cdpSession.detach).toHaveBeenCalled();
   });
 });

@@ -113,6 +113,67 @@ export const CHROMIUM_HAOS_ARGS = Object.freeze([
   ...CHROMIUM_ANTI_SSRF_ARGS,
 ]);
 
+/**
+ * Injected into every page/frame before page scripts run.
+ * Disables WebAuthn/Passkey APIs cleanly so Chromium never spawns an invisible
+ * native C++ modal dialog over CDP screencast and sites immediately fall back
+ * to TOTP / Authenticator App / SMS / push approval.
+ */
+export function disableWebAuthnInCloudBrowser() {
+  try {
+    if (typeof window !== "undefined" && "PublicKeyCredential" in window) {
+      try {
+        Object.defineProperty(window, "PublicKeyCredential", {
+          value: undefined,
+          configurable: true,
+          writable: true,
+        });
+      } catch {
+        try {
+          if (window.PublicKeyCredential) {
+            window.PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable = async () => false;
+            window.PublicKeyCredential.isConditionalMediationAvailable = async () => false;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (typeof navigator !== "undefined" && navigator.credentials) {
+      const creds = navigator.credentials;
+      const origGet = typeof creds.get === "function" ? creds.get.bind(creds) : null;
+      const origCreate = typeof creds.create === "function" ? creds.create.bind(creds) : null;
+      const rejectWebAuthn = () => {
+        const err =
+          typeof DOMException !== "undefined"
+            ? new DOMException("Passkeys and security keys are unavailable in remote cloud browser", "NotSupportedError")
+            : Object.assign(new Error("Passkeys and security keys are unavailable in remote cloud browser"), {
+                name: "NotSupportedError",
+              });
+        return Promise.reject(err);
+      };
+      if (origGet) {
+        creds.get = function firulaisSafeGet(options) {
+          if (options && typeof options === "object" && "publicKey" in options) {
+            return rejectWebAuthn();
+          }
+          return origGet(options);
+        };
+      }
+      if (origCreate) {
+        creds.create = function firulaisSafeCreate(options) {
+          if (options && typeof options === "object" && "publicKey" in options) {
+            return rejectWebAuthn();
+          }
+          return origCreate(options);
+        };
+      }
+    }
+  } catch {
+    // never break page execution
+  }
+}
+
 async function defaultReadCgroupRamMb() {
   for (const file of ["/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"]) {
     try {
@@ -278,6 +339,12 @@ export function createBrowserManager(config, deps = {}) {
       args: [...CHROMIUM_HAOS_ARGS],
     });
 
+    // Disable WebAuthn/Passkey APIs across all pages & iframes so Chromium never opens
+    // invisible native passkey/QR dialogs over CDP screencast and sites fall back cleanly to TOTP/SMS.
+    if (typeof context.addInitScript === "function") {
+      await context.addInitScript(disableWebAuthnInCloudBrowser);
+    }
+
     // Enforce real-time Anti-SSRF on all requests and redirects,
     // with optional single-use OAuth loopback callback capture (zero socket opened to localhost).
     if (typeof context.route === "function") {
@@ -323,6 +390,53 @@ export function createBrowserManager(config, deps = {}) {
     const pages = typeof context.pages === "function" ? context.pages() : [];
     const page = pages[0] ?? (await context.newPage());
 
+    const detachEmulationCdp = async (session) => {
+      if (!session?.emulationCdp) return;
+      const oldCdp = session.emulationCdp;
+      session.emulationCdp = null;
+      session.emulationPage = null;
+      try {
+        await oldCdp.detach?.();
+      } catch {
+        // ignore detach errors on closed page
+      }
+    };
+
+    /**
+     * Applies viewport dimensions + real mobile device emulation (`mobile: true` + touch)
+     * when width <= 600px so non-responsive desktop pages (like www.facebook.com 2FA) zoom-to-fit
+     * inside a phone canvas instead of clipping off the right side of the screen.
+     */
+    const applyViewportEmulation = async (session, targetPage, nextViewport) => {
+      if (!session || !targetPage || !nextViewport) return;
+      if (typeof targetPage.setViewportSize === "function") {
+        await targetPage.setViewportSize(nextViewport).catch(() => {});
+      }
+      if (typeof session.context?.newCDPSession !== "function") return;
+      const isMobile = nextViewport.width <= 600;
+      try {
+        if (!session.emulationCdp || session.emulationPage !== targetPage) {
+          await detachEmulationCdp(session);
+          session.emulationCdp = await session.context.newCDPSession(targetPage);
+          session.emulationPage = targetPage;
+        }
+        await session.emulationCdp.send("Emulation.setDeviceMetricsOverride", {
+          width: nextViewport.width,
+          height: nextViewport.height,
+          deviceScaleFactor: 1,
+          mobile: isMobile,
+          screenWidth: nextViewport.width,
+          screenHeight: nextViewport.height,
+        });
+        await session.emulationCdp.send("Emulation.setTouchEmulationEnabled", {
+          enabled: isMobile,
+          maxTouchPoints: isMobile ? 5 : 1,
+        });
+      } catch {
+        await detachEmulationCdp(session);
+      }
+    };
+
     const pageChangeListeners = new Set();
     const notifyPageChange = () => {
       for (const fn of pageChangeListeners) {
@@ -351,6 +465,7 @@ export function createBrowserManager(config, deps = {}) {
             active.page = remaining[remaining.length - 1];
             active.pageCrashed = false;
             active.lastRefs = {};
+            void applyViewportEmulation(active, active.page, active.viewport);
             notifyPageChange();
           }
         });
@@ -364,12 +479,12 @@ export function createBrowserManager(config, deps = {}) {
       context.on("page", async (newPage) => {
         if (!active) return;
         attachPageLifecycle(newPage);
-        if (typeof newPage.setViewportSize === "function" && active.viewport) {
-          await newPage.setViewportSize(active.viewport).catch(() => {});
-        }
         active.page = newPage;
         active.pageCrashed = false;
         active.lastRefs = {};
+        if (active.viewport) {
+          await applyViewportEmulation(active, newPage, active.viewport);
+        }
         notifyPageChange();
 
         const currentPages = typeof context.pages === "function" ? context.pages() : [];
@@ -392,12 +507,20 @@ export function createBrowserManager(config, deps = {}) {
       page,
       pageCrashed: false,
       attachCrashWatcher: attachPageLifecycle,
+      applyViewportEmulation,
+      detachEmulationCdp,
+      emulationCdp: null,
+      emulationPage: null,
       pageChangeListeners,
       lastRefs: {},
       oauthCapture: null,
       createdAtMs: now,
       lastActiveAtMs: now,
     };
+
+    if (viewport.width <= 600) {
+      await applyViewportEmulation(active, page, viewport);
+    }
 
     return { ok: true, value: toSessionInfo(active) };
   }
@@ -413,6 +536,7 @@ export function createBrowserManager(config, deps = {}) {
     }
     const closing = active;
     active = null;
+    await closing.detachEmulationCdp?.(closing);
     try {
       await closing.context.close();
     } catch {
@@ -428,12 +552,14 @@ export function createBrowserManager(config, deps = {}) {
     if (!active) return null;
     const closed = typeof active.page?.isClosed === "function" && active.page.isClosed();
     if (active.pageCrashed || closed) {
+      await active.detachEmulationCdp?.(active);
       await active.page?.close?.().catch(() => {});
       const freshPage = await active.context.newPage();
       active.page = freshPage;
       active.pageCrashed = false;
       active.lastRefs = {};
       active.attachCrashWatcher?.(freshPage);
+      await active.applyViewportEmulation?.(active, freshPage, active.viewport);
     }
     return active.page;
   }
@@ -685,9 +811,7 @@ export function createBrowserManager(config, deps = {}) {
     }
     const page = await ensureHealthyPage();
     const next = { width: parsed.data.width, height: parsed.data.height };
-    if (typeof page.setViewportSize === "function") {
-      await page.setViewportSize(next);
-    }
+    await active.applyViewportEmulation(active, page, next);
     active.viewport = next;
     active.lastActiveAtMs = nowFn();
     return { ok: true, value: toSessionInfo(active) };
