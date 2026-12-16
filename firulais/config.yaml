@@ -1,5 +1,5 @@
 name: "Firulais"
-version: "0.2.4"
+version: "0.3.0"
 slug: "firulais"
 description: "Your loyal Home Assistant AI browser that fetches the web for you — Playwright + KasmVNC with Zero-Trust auth, Anti-SSRF and auto-sleep."
 url: "https://github.com/TheDarkySide/haos-firulais"

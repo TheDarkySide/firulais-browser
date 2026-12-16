@@ -24,4 +24,8 @@ export PROFILES_DIR="${PROFILES_DIR:-/data/profiles}"
 # external auth is enforced strictly by server.mjs (Cloudflare Access JWT or Bearer).
 su - firulais -c 'mkdir -p ~/.vnc && printf "unused\nunused\n" | kasmvncpasswd -u firulais -wo >/dev/null 2>&1 || true'
 
-exec su -s /bin/bash firulais -c "cd /opt/firulais && exec node src/server.mjs"
+# Drop privileges in-place via setpriv (no intermediate su child) so dumb-init forwards
+# SIGTERM directly to Node and HAOS Supervisor sees a clean exit code 0.
+cd /opt/firulais
+exec setpriv --reuid=firulais --regid=firulais --init-groups --inh-caps=-all \
+  env HOME=/home/firulais USER=firulais node /opt/firulais/src/server.mjs

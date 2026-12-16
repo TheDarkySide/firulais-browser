@@ -4,7 +4,9 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { captureAccessibleSnapshot, captureAnnotatedScreenshot } from "./a11y.mjs";
+import { captureAccessibleSnapshot, captureAnnotatedScreenshot, scrubSensitiveText } from "./a11y.mjs";
+import { computeSnapshotDiff } from "./diff.mjs";
+import { extractPageMarkdown } from "./read.mjs";
 import { CHROMIUM_ANTI_SSRF_ARGS, validateNavigationUrl } from "./ssrf.mjs";
 
 export const ProfileSlugSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{1,30}$/, {
@@ -98,6 +100,20 @@ export const BrowserActionSchema = z.discriminatedUnion("kind", [
     deltaY: z.number().int().min(-4000).max(4000),
   }),
 ]);
+
+export const BatchStepSchema = z.union([
+  BrowserActionSchema,
+  z.object({
+    kind: z.literal("wait"),
+    ms: z.number().int().min(50).max(5000).default(400),
+  }),
+]);
+
+export const BatchActionsSchema = z.object({
+  actions: z.array(BatchStepSchema).min(1).max(10),
+  stopOnError: z.boolean().default(true),
+  includeSnapshot: z.boolean().default(true),
+});
 
 export const CHROMIUM_HAOS_ARGS = Object.freeze([
   "--disable-dev-shm-usage",
@@ -455,6 +471,33 @@ export function createBrowserManager(config, deps = {}) {
             active.pageCrashed = true;
           }
         });
+        // Auto-handle blocking JS dialogs (alert/confirm/prompt/beforeunload) so background
+        // sessions never deadlock; record scrubbed messages in recentDialogs for observability.
+        targetPage.on("dialog", async (dialog) => {
+          const dialogType = typeof dialog.type === "function" ? dialog.type() : "alert";
+          const rawMsg = typeof dialog.message === "function" ? dialog.message() : "";
+          const actionTaken = dialogType === "beforeunload" ? "accepted" : "dismissed";
+          try {
+            if (actionTaken === "accepted") {
+              await dialog.accept?.();
+            } else {
+              await dialog.dismiss?.();
+            }
+          } catch {
+            // ignore already-handled dialog
+          }
+          if (active) {
+            active.recentDialogs = [
+              ...(active.recentDialogs || []).slice(-4),
+              {
+                type: dialogType,
+                message: scrubSensitiveText(rawMsg).slice(0, 200),
+                action: actionTaken,
+                atIso: new Date(nowFn()).toISOString(),
+              },
+            ];
+          }
+        });
         targetPage.on("close", () => {
           if (!active || active.page !== targetPage) return;
           const remaining =
@@ -513,6 +556,8 @@ export function createBrowserManager(config, deps = {}) {
       emulationPage: null,
       pageChangeListeners,
       lastRefs: {},
+      lastSnapshot: null,
+      recentDialogs: [],
       oauthCapture: null,
       createdAtMs: now,
       lastActiveAtMs: now,
@@ -564,20 +609,174 @@ export function createBrowserManager(config, deps = {}) {
     return active.page;
   }
 
-  async function snapshot(sessionId) {
+  /**
+   * Waits briefly for scroll/layout transitions to settle (inspired by agent-browser scroll_settle).
+   */
+  async function settlePage(page, maxWaitMs = 250) {
+    if (typeof page?.evaluate !== "function") return;
+    try {
+      await page.evaluate(
+        (budgetMs) =>
+          new Promise((resolve) => {
+            if (typeof requestAnimationFrame !== "function") {
+              resolve(true);
+              return;
+            }
+            let lastX = window.scrollX;
+            let lastY = window.scrollY;
+            let stableFrames = 0;
+            const deadline = Date.now() + budgetMs;
+            const tick = () => {
+              if (Date.now() >= deadline) {
+                resolve(true);
+                return;
+              }
+              if (window.scrollX === lastX && window.scrollY === lastY) {
+                stableFrames += 1;
+                if (stableFrames >= 2) {
+                  resolve(true);
+                  return;
+                }
+              } else {
+                lastX = window.scrollX;
+                lastY = window.scrollY;
+                stableFrames = 0;
+              }
+              requestAnimationFrame(tick);
+            };
+            requestAnimationFrame(tick);
+          }),
+        maxWaitMs
+      );
+    } catch {
+      // ignore if page navigated or mock evaluate doesn't support it
+    }
+  }
+
+  /**
+   * Fast pre-click hit-test (inspired by agent-browser click_point):
+   * detects disabled buttons or covering overlays/banners in <20ms instead of hanging 10s.
+   */
+  async function preflightClickCheck(targetFrame, ref) {
+    if (typeof targetFrame?.evaluate !== "function") {
+      return { ok: true };
+    }
+    try {
+      const probe = await targetFrame.evaluate((targetRef) => {
+        if (typeof document === "undefined" || typeof document.querySelector !== "function") {
+          return { status: "skip" };
+        }
+        const el = document.querySelector(`[data-firulais-ref="${targetRef}"]`);
+        if (!el) return { status: "not_found" };
+
+        const disabled =
+          Boolean(el.disabled) || (el.getAttribute("aria-disabled") || "").toLowerCase() === "true";
+        if (disabled) {
+          const label = (el.getAttribute("aria-label") || el.innerText || el.textContent || "")
+            .trim()
+            .slice(0, 80);
+          return { status: "disabled", label };
+        }
+
+        if (typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+          return { status: "hidden" };
+        }
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        if (typeof document.elementFromPoint === "function") {
+          const hit = document.elementFromPoint(cx, cy);
+          if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+            const blockerTag = hit.tagName ? hit.tagName.toLowerCase() : "element";
+            const blockerRole = hit.getAttribute?.("role") || "";
+            const blockerText = (hit.getAttribute?.("aria-label") || hit.innerText || hit.textContent || "")
+              .replace(/\s+/g, " ")
+              .trim()
+              .slice(0, 80);
+            return {
+              status: "occluded",
+              blocker: `<${blockerTag}${blockerRole ? ` role="${blockerRole}"` : ""}>${blockerText ? ` "${blockerText}"` : ""}`,
+            };
+          }
+        }
+        return { status: "ok" };
+      }, ref);
+
+      if (!probe || typeof probe !== "object" || !("status" in probe)) {
+        return { ok: true };
+      }
+      if (probe.status === "disabled") {
+        return {
+          ok: false,
+          status: 409,
+          code: "ELEMENT_DISABLED",
+          message: `Element [${ref}]${probe.label ? ` ("${probe.label}")` : ""} is disabled — cannot click`,
+        };
+      }
+      if (probe.status === "occluded") {
+        return {
+          ok: false,
+          status: 409,
+          code: "ELEMENT_OCCLUDED",
+          message: `Element [${ref}] is covered by ${probe.blocker || "an overlay/modal"} — dismiss the overlay first`,
+        };
+      }
+      if (probe.status === "hidden") {
+        return {
+          ok: false,
+          status: 409,
+          code: "ELEMENT_HIDDEN",
+          message: `Element [${ref}] has zero size or is hidden`,
+        };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: true };
+    }
+  }
+
+  async function snapshot(sessionId, { settle = true } = {}) {
     if (!active || active.id !== sessionId) {
       return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
     }
     active.lastActiveAtMs = nowFn();
     const page = await ensureHealthyPage();
+    if (settle) {
+      await settlePage(page, 200);
+    }
     const snap = await captureAccessibleSnapshot(page);
+    const diff = computeSnapshotDiff(active.lastSnapshot, snap);
     active.lastRefs = snap.refs;
+    active.lastSnapshot = { url: snap.url, title: snap.title, refs: snap.refs };
     return {
       ok: true,
       value: {
         sessionId: active.id,
         backend: "haos-firulais",
         ...snap,
+        diff,
+        recentDialogs: active.recentDialogs || [],
+      },
+    };
+  }
+
+  async function read(sessionId, { maxChars = 12_000 } = {}) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+    active.lastActiveAtMs = nowFn();
+    const page = await ensureHealthyPage();
+    await settlePage(page, 200);
+    const doc = await extractPageMarkdown(page, { maxChars });
+    return {
+      ok: true,
+      value: {
+        sessionId: active.id,
+        backend: "haos-firulais",
+        ...doc,
       },
     };
   }
@@ -644,13 +843,16 @@ export function createBrowserManager(config, deps = {}) {
     active.lastActiveAtMs = nowFn();
     const page = await ensureHealthyPage();
 
-    const resolveRefTarget = (ref) => {
+    const resolveRefFrame = (ref) => {
       const meta = active.lastRefs?.[ref];
       const frames = typeof page.frames === "function" ? page.frames() : [page];
-      const targetFrame =
-        meta && typeof meta.frameIndex === "number" && frames[meta.frameIndex]
-          ? frames[meta.frameIndex]
-          : page;
+      return meta && typeof meta.frameIndex === "number" && frames[meta.frameIndex]
+        ? frames[meta.frameIndex]
+        : page;
+    };
+
+    const resolveRefTarget = (ref) => {
+      const targetFrame = resolveRefFrame(ref);
       return targetFrame.locator(`[data-firulais-ref="${ref}"]`).first();
     };
 
@@ -684,6 +886,11 @@ export function createBrowserManager(config, deps = {}) {
       }
 
       case "click": {
+        const targetFrame = resolveRefFrame(action.ref);
+        const preflight = await preflightClickCheck(targetFrame, action.ref);
+        if (!preflight.ok) {
+          return preflight;
+        }
         const locator = resolveRefTarget(action.ref);
         await locator.click({ button: action.button, timeout: 10_000 });
         return { ok: true, value: { url: page.url() } };
@@ -719,6 +926,90 @@ export function createBrowserManager(config, deps = {}) {
         return { ok: true, value: { url: page.url() } };
       }
     }
+  }
+
+  /**
+   * Executes a bounded sequence of up to 10 actions in a single round-trip (inspired by agent-browser batch),
+   * short-circuiting on error/occlusion/HITL and returning a post-batch snapshot + semantic diff.
+   */
+  async function batch(sessionId, rawBatch, { bypassHitlPause = false } = {}) {
+    if (!active || active.id !== sessionId) {
+      return { ok: false, status: 404, code: "SESSION_NOT_FOUND", message: "Session not found" };
+    }
+
+    const parsed = BatchActionsSchema.safeParse(rawBatch);
+    if (!parsed.success) {
+      return {
+        ok: false,
+        status: 400,
+        code: "INVALID_BATCH",
+        message: parsed.error.issues.map((i) => i.message).join("; "),
+      };
+    }
+
+    const { actions, stopOnError, includeSnapshot } = parsed.data;
+    if (active.status === "paused_hitl" && !bypassHitlPause) {
+      return {
+        ok: false,
+        status: 409,
+        code: "SESSION_PAUSED_HITL",
+        message: "Session is paused for HITL/human takeover",
+      };
+    }
+
+    const stepResults = [];
+    let stoppedEarly = false;
+
+    for (let i = 0; i < actions.length; i++) {
+      const step = actions[i];
+      if (step.kind === "wait") {
+        await new Promise((r) => setTimeout(r, step.ms));
+        stepResults.push({ index: i, kind: "wait", ok: true, ms: step.ms });
+        continue;
+      }
+
+      const res = await act(sessionId, step, { bypassHitlPause });
+      if (!res.ok) {
+        stepResults.push({
+          index: i,
+          kind: step.kind,
+          ok: false,
+          code: res.code,
+          message: res.message,
+        });
+        if (stopOnError) {
+          stoppedEarly = true;
+          break;
+        }
+      } else {
+        stepResults.push({
+          index: i,
+          kind: step.kind,
+          ok: true,
+          url: res.value?.url,
+        });
+      }
+    }
+
+    let postSnapshot = null;
+    if (includeSnapshot && active && active.id === sessionId) {
+      const snapRes = await snapshot(sessionId);
+      if (snapRes.ok) {
+        postSnapshot = snapRes.value;
+      }
+    }
+
+    return {
+      ok: true,
+      value: {
+        sessionId,
+        completedCount: stepResults.filter((s) => s.ok).length,
+        totalRequested: actions.length,
+        stoppedEarly,
+        steps: stepResults,
+        snapshot: postSnapshot,
+      },
+    };
   }
 
   async function pause(sessionId) {
@@ -1062,8 +1353,10 @@ export function createBrowserManager(config, deps = {}) {
     getSession,
     closeSession,
     snapshot,
+    read,
     screenshot,
     act,
+    batch,
     pause,
     resume,
     armOAuthCapture,

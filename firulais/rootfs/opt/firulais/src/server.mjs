@@ -182,6 +182,18 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
           return;
         }
 
+        if (subRoute === "read" && method === "GET") {
+          const maxCharsParam = Number(urlObj.searchParams.get("maxChars"));
+          const maxChars = Number.isFinite(maxCharsParam) && maxCharsParam > 0 ? maxCharsParam : 12_000;
+          const result = await browserManager.read(sessionId, { maxChars });
+          if (!result.ok) {
+            sendJson(res, result.status, { ok: false, error: { code: result.code, message: result.message } });
+            return;
+          }
+          sendJson(res, 200, { ok: true, value: result.value });
+          return;
+        }
+
         if (subRoute === "screenshot" && method === "GET") {
           const rawHighlight = urlObj.searchParams.get("highlight") || "";
           const highlightRefs = rawHighlight
@@ -201,6 +213,18 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
           const body = await readJsonBody(req);
           const bypassHitlPause = body?.bypassHitlPause === true;
           const result = await browserManager.act(sessionId, body, { bypassHitlPause });
+          if (!result.ok) {
+            sendJson(res, result.status, { ok: false, error: { code: result.code, message: result.message } });
+            return;
+          }
+          sendJson(res, 200, { ok: true, value: result.value });
+          return;
+        }
+
+        if (subRoute === "batch" && !subAction && method === "POST") {
+          const body = await readJsonBody(req);
+          const bypassHitlPause = body?.bypassHitlPause === true;
+          const result = await browserManager.batch(sessionId, body, { bypassHitlPause });
           if (!result.ok) {
             sendJson(res, result.status, { ok: false, error: { code: result.code, message: result.message } });
             return;
