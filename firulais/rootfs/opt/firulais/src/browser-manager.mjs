@@ -106,6 +106,7 @@ export const CHROMIUM_HAOS_ARGS = Object.freeze([
   "--js-flags=--max-old-space-size=512",
   "--disable-extensions",
   "--disable-background-networking",
+  "--disable-features=WebAuthenticationCableV2Support,WebAuthenticationRemoteDesktopSupport",
   "--mute-audio",
   "--no-first-run",
   "--no-default-browser-check",
@@ -322,23 +323,59 @@ export function createBrowserManager(config, deps = {}) {
     const pages = typeof context.pages === "function" ? context.pages() : [];
     const page = pages[0] ?? (await context.newPage());
 
-    const attachCrashWatcher = (targetPage) => {
+    const pageChangeListeners = new Set();
+    const notifyPageChange = () => {
+      for (const fn of pageChangeListeners) {
+        try {
+          fn();
+        } catch {
+          // ignore listener error
+        }
+      }
+    };
+
+    const attachPageLifecycle = (targetPage) => {
       if (typeof targetPage?.on === "function") {
         targetPage.on("crash", () => {
           if (active && active.page === targetPage) {
             active.pageCrashed = true;
           }
         });
+        targetPage.on("close", () => {
+          if (!active || active.page !== targetPage) return;
+          const remaining =
+            typeof active.context.pages === "function"
+              ? active.context.pages().filter((p) => p !== targetPage && !p.isClosed?.())
+              : [];
+          if (remaining.length > 0) {
+            active.page = remaining[remaining.length - 1];
+            active.pageCrashed = false;
+            active.lastRefs = {};
+            notifyPageChange();
+          }
+        });
       }
     };
-    attachCrashWatcher(page);
+    attachPageLifecycle(page);
 
-    // Limit open tabs to 2 to protect 8 GB HAOS RAM
+    // Auto-switch active page to newly opened OAuth/login popups (e.g. "Sign in with Google"),
+    // and cap total open tabs to 3 to protect 8 GB HAOS RAM.
     if (typeof context.on === "function") {
       context.on("page", async (newPage) => {
-        const currentPages = context.pages();
-        if (currentPages.length > 2) {
-          await newPage.close().catch(() => {});
+        if (!active) return;
+        attachPageLifecycle(newPage);
+        if (typeof newPage.setViewportSize === "function" && active.viewport) {
+          await newPage.setViewportSize(active.viewport).catch(() => {});
+        }
+        active.page = newPage;
+        active.pageCrashed = false;
+        active.lastRefs = {};
+        notifyPageChange();
+
+        const currentPages = typeof context.pages === "function" ? context.pages() : [];
+        if (currentPages.length > 3) {
+          const oldest = currentPages.find((p) => p !== newPage);
+          await oldest?.close?.().catch(() => {});
         }
       });
     }
@@ -354,7 +391,8 @@ export function createBrowserManager(config, deps = {}) {
       context,
       page,
       pageCrashed: false,
-      attachCrashWatcher,
+      attachCrashWatcher: attachPageLifecycle,
+      pageChangeListeners,
       lastRefs: {},
       oauthCapture: null,
       createdAtMs: now,
@@ -790,6 +828,14 @@ export function createBrowserManager(config, deps = {}) {
     }
   }
 
+  function subscribePageChange(sessionId, listener) {
+    if (!active || active.id !== sessionId) return () => {};
+    active.pageChangeListeners.add(listener);
+    return () => {
+      active?.pageChangeListeners?.delete(listener);
+    };
+  }
+
   function onWsClientConnect() {
     wsClients += 1;
     if (active) active.lastActiveAtMs = nowFn();
@@ -901,6 +947,7 @@ export function createBrowserManager(config, deps = {}) {
     setViewport,
     attachScreencast,
     dispatchLiveInput,
+    subscribePageChange,
     onWsClientConnect,
     onWsClientDisconnect,
     tickIdle,

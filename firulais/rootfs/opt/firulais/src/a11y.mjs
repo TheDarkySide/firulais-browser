@@ -80,6 +80,9 @@ async function extractFrameNodes(frame, { startCounter, maxNodes, frameOffsetX =
         const isPassword =
           inputType === "password" ||
           (el.getAttribute("autocomplete") || "").toLowerCase().includes("one-time-code");
+        const isDisabled =
+          Boolean(el.disabled) ||
+          (el.getAttribute("aria-disabled") || "").toLowerCase() === "true";
 
         const ref = `e${counter++}`;
         el.setAttribute("data-firulais-ref", ref);
@@ -124,6 +127,7 @@ async function extractFrameNodes(frame, { startCounter, maxNodes, frameOffsetX =
           tagName,
           inputType,
           isPassword,
+          isDisabled,
           value: isPassword ? "[REDACTED]" : rawValue,
           bbox: {
             x: Math.round(rect.x + offsetX),
@@ -225,6 +229,7 @@ export async function captureAccessibleSnapshot(page, { maxNodes = 250 } = {}) {
         tagName: node.tagName,
         ...(node.inputType ? { inputType: node.inputType } : {}),
         isPassword: Boolean(node.isPassword),
+        isDisabled: Boolean(node.isDisabled),
         bbox: node.bbox,
         domDigest,
         frameIndex,
@@ -232,8 +237,9 @@ export async function captureAccessibleSnapshot(page, { maxNodes = 250 } = {}) {
       };
 
       const valueSuffix = cleanValue && node.role === "textbox" ? ` val="${cleanValue.slice(0, 40)}"` : "";
+      const disabledSuffix = node.isDisabled ? " (disabled)" : "";
       const indent = isChildFrame ? "  " : "";
-      lines.push(`${indent}- ${node.role} "${cleanName}" [${node.ref}]${valueSuffix}`);
+      lines.push(`${indent}- ${node.role} "${cleanName}" [${node.ref}]${valueSuffix}${disabledSuffix}`);
     }
   }
 

@@ -541,4 +541,81 @@ describe("BrowserManager & HTTP/WS Server Integration", () => {
 
     await manager.shutdown();
   });
+
+  it("auto-switches active page to newly opened popup tabs and restores parent on close, plus marks disabled buttons", async () => {
+    const pageEvents = new EventEmitter();
+    const popupEvents = new EventEmitter();
+    const ctxEvents = new EventEmitter();
+
+    const parentPage = createFakePage();
+    parentPage.on = (ev, fn) => pageEvents.on(ev, fn);
+    parentPage.isClosed = () => false;
+
+    const popupPage = createFakePage();
+    popupPage.url = () => "https://accounts.google.com/o/oauth2/popup";
+    popupPage.title = async () => "Google Sign-In";
+    popupPage.on = (ev, fn) => popupEvents.on(ev, fn);
+    popupPage.isClosed = () => popupClosed;
+    popupPage.evaluate = async () => ({
+      nodes: [
+        {
+          ref: "e1",
+          role: "button",
+          name: "Continuar",
+          tagName: "div",
+          isPassword: false,
+          isDisabled: true,
+          value: "",
+          bbox: { x: 10, y: 10, width: 120, height: 40 },
+        },
+      ],
+      nextCounter: 2,
+    });
+    let popupClosed = false;
+    const openPages = [parentPage];
+
+    const deps = createFakeDeps({ ramMb: 300 });
+    deps.chromium.launchPersistentContext = async () => ({
+      route: vi.fn(async () => {}),
+      pages: () => openPages,
+      newPage: async () => parentPage,
+      on: (ev, fn) => ctxEvents.on(ev, fn),
+      storageState: vi.fn(async () => {}),
+      close: vi.fn(async () => {}),
+    });
+
+    const config = loadConfig({
+      AUTH_MODE: "bearer_token",
+      BEARER_TOKEN: "test-firulais-bearer-secret-9999",
+    });
+    const manager = createBrowserManager(config, deps);
+    const created = await manager.createSession({ mode: "ephemeral" });
+    expect(created.ok).toBe(true);
+
+    let pageChangeCount = 0;
+    manager.subscribePageChange(created.value.sessionId, () => {
+      pageChangeCount += 1;
+    });
+
+    // Simulate window.open() popup tab
+    openPages.push(popupPage);
+    ctxEvents.emit("page", popupPage);
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(pageChangeCount).toBe(1);
+    const popupSnap = await manager.snapshot(created.value.sessionId);
+    expect(popupSnap.ok).toBe(true);
+    expect(popupSnap.value.url).toBe("https://accounts.google.com/o/oauth2/popup");
+    expect(popupSnap.value.treeText).toContain('button "Continuar" [e1] (disabled)');
+    expect(popupSnap.value.refs.e1.isDisabled).toBe(true);
+
+    // Closing the popup restores parent page automatically
+    popupClosed = true;
+    openPages.pop();
+    popupEvents.emit("close");
+    expect(pageChangeCount).toBe(2);
+    expect(manager.getSession(created.value.sessionId).currentUrl).toBe("https://example.com");
+
+    await manager.shutdown();
+  });
 });

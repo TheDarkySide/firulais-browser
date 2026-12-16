@@ -304,6 +304,7 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
         if (wsMode === "cdp") {
           let closed = false;
           let screencast = null;
+          let unsubscribePageChange = () => {};
 
           const sendSafe = (obj) => {
             if (!closed && clientWs.readyState === WebSocket.OPEN) {
@@ -336,6 +337,14 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
             await screencast?.pushInitialFrame?.();
           };
 
+          if (typeof browserManager.subscribePageChange === "function") {
+            unsubscribePageChange = browserManager.subscribePageChange(sid, () => {
+              if (!closed) {
+                void startStream().catch(() => {});
+              }
+            });
+          }
+
           void startStream().catch((err) => {
             sendSafe({ type: "error", message: err instanceof Error ? err.message : String(err) });
           });
@@ -343,6 +352,7 @@ export function createApp({ config, manager, authenticator, createUpstreamWs } =
           const cleanupCdp = async () => {
             if (closed) return;
             closed = true;
+            unsubscribePageChange();
             browserManager.onWsClientDisconnect();
             if (screencast) {
               const s = screencast;
