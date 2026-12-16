@@ -177,6 +177,21 @@ describe("Firulais v0.4.0 features (Downloads, Upload, Shadow DOM / CDP AXTree, 
       expect(dlRaw.headers.get("content-type")).toBe("application/pdf");
       expect(await dlRaw.text()).toBe("%PDF-1.4 FAKE INVOICE");
 
+      // Simulate inline PDF response (Content-Disposition: inline) -> also captured cleanly!
+      pageEvents.emit("response", {
+        status: () => 200,
+        url: () => "https://portal.example.com/genteag/aopenpdf.aspx?token=abc",
+        headers: () => ({
+          "content-type": "application/pdf",
+          "content-disposition": "inline; filename=recibo-nov.pdf",
+        }),
+        body: async () => Buffer.from("%PDF-1.4 INLINE RECEIPT"),
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      const dlList2 = await (await fetch(`${base}/v1/sessions/${sid}/downloads`, { headers })).json();
+      expect(dlList2.value.downloads).toHaveLength(2);
+      expect(dlList2.value.downloads[1].filename).toBe("recibo-nov.pdf");
+
       // Upload file into Shadow DOM file_input via POST /upload
       const upRes = await (await fetch(`${base}/v1/sessions/${sid}/upload`, {
         method: "POST",
