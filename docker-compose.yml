@@ -1,0 +1,22 @@
+services:
+  firulais-browser:
+    image: ghcr.io/thedarkyside/firulais-browser:latest
+    container_name: firulais-browser
+    restart: unless-stopped
+    # Bind only to loopback by default; expose behind Cloudflare Tunnel, Tailscale, or reverse proxy.
+    ports:
+      - "${FIRULAIS_BIND_HOST:-127.0.0.1}:${FIRULAIS_PORT:-8787}:8787"
+    environment:
+      AUTH_MODE: "${AUTH_MODE:-bearer_token}"
+      BEARER_TOKEN: "${BEARER_TOKEN:-}"
+      CF_TEAM_DOMAIN: "${CF_TEAM_DOMAIN:-}"
+      CF_AUD: "${CF_AUD:-}"
+      MAX_RAM_MB: "${MAX_RAM_MB:-1250}"
+      IDLE_SLEEP_SEC: "${IDLE_SLEEP_SEC:-180}"
+      EPHEMERAL_TTL_SEC: "${EPHEMERAL_TTL_SEC:-900}"
+    volumes:
+      - ./data/profiles:/data/profiles
+    shm_size: "256m"
+    mem_limit: "1600m"
+    security_opt:
+      - no-new-privileges:true

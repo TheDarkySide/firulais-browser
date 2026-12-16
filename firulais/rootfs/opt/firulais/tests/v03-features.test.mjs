@@ -1,7 +1,15 @@
 import { EventEmitter } from "node:events";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createAuthenticator } from "../src/auth.mjs";
-import { createBrowserManager } from "../src/browser-manager.mjs";
+import {
+  CHROMIUM_HAOS_ARGS,
+  createBrowserManager,
+  disableWebAuthnInCloudBrowser,
+  pruneProfileCaches,
+} from "../src/browser-manager.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { computeSnapshotDiff } from "../src/diff.mjs";
 import { scrubMarkdown } from "../src/read.mjs";
@@ -237,6 +245,43 @@ describe("Firulais v0.3.0 features (diff, read, hit-test, batch, auto-dialog)", 
     } finally {
       await manager.shutdown();
       await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("includes anti-automation hygiene and prunes Chromium cache bloat without touching cookies", async () => {
+    expect(CHROMIUM_HAOS_ARGS).toContain("--disable-blink-features=AutomationControlled");
+
+    // Verify navigator.webdriver neutralization
+    const prevNav = globalThis.navigator;
+    const fakeProto = { webdriver: true };
+    const fakeNav = Object.create(fakeProto);
+    Object.defineProperty(globalThis, "navigator", { value: fakeNav, configurable: true, writable: true });
+    try {
+      disableWebAuthnInCloudBrowser();
+      expect(fakeNav.webdriver).toBeUndefined();
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true, writable: true });
+    }
+
+    // Verify pruneProfileCaches removes Cache/GPUCache/Code Cache while keeping Cookies & storage-state.json
+    const tmpProfile = await fs.mkdtemp(path.join(os.tmpdir(), "firulais-prune-test-"));
+    try {
+      await fs.mkdir(path.join(tmpProfile, "Default", "Cache"), { recursive: true });
+      await fs.mkdir(path.join(tmpProfile, "Default", "GPUCache"), { recursive: true });
+      await fs.mkdir(path.join(tmpProfile, "Default", "Service Worker", "CacheStorage"), { recursive: true });
+      await fs.writeFile(path.join(tmpProfile, "Default", "Cache", "blob1"), "x");
+      await fs.writeFile(path.join(tmpProfile, "Default", "Cookies"), "sqlite-cookies");
+      await fs.writeFile(path.join(tmpProfile, "storage-state.json"), '{"cookies":[]}');
+
+      await pruneProfileCaches(tmpProfile);
+
+      await expect(fs.access(path.join(tmpProfile, "Default", "Cache"))).rejects.toThrow();
+      await expect(fs.access(path.join(tmpProfile, "Default", "GPUCache"))).rejects.toThrow();
+      await expect(fs.access(path.join(tmpProfile, "Default", "Service Worker", "CacheStorage"))).rejects.toThrow();
+      expect(await fs.readFile(path.join(tmpProfile, "Default", "Cookies"), "utf8")).toBe("sqlite-cookies");
+      expect(await fs.readFile(path.join(tmpProfile, "storage-state.json"), "utf8")).toBe('{"cookies":[]}');
+    } finally {
+      await fs.rm(tmpProfile, { recursive: true, force: true });
     }
   });
 });

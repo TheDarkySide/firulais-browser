@@ -6,14 +6,19 @@ mkdir -p /data/profiles /tmp/firulais
 chown -R firulais:firulais /data/profiles /tmp/firulais
 
 if [[ -f "${OPTIONS_FILE}" ]]; then
-  export AUTH_MODE="$(jq -r '.auth_mode // "bearer_token"' "${OPTIONS_FILE}")"
-  export CF_TEAM_DOMAIN="$(jq -r '.cf_team_domain // ""' "${OPTIONS_FILE}")"
-  export CF_AUD="$(jq -r '.cf_aud // ""' "${OPTIONS_FILE}")"
-  export BEARER_TOKEN="$(jq -r '.bearer_token // ""' "${OPTIONS_FILE}")"
-  export MAX_RAM_MB="$(jq -r '.max_ram_mb // 1250' "${OPTIONS_FILE}")"
-  export IDLE_SLEEP_SEC="$(jq -r '.idle_sleep_sec // 180' "${OPTIONS_FILE}")"
-  export EPHEMERAL_TTL_SEC="$(jq -r '.ephemeral_ttl_sec // 900' "${OPTIONS_FILE}")"
+  export AUTH_MODE="${AUTH_MODE:-$(jq -r '.auth_mode // "bearer_token"' "${OPTIONS_FILE}")}"
+  export CF_TEAM_DOMAIN="${CF_TEAM_DOMAIN:-$(jq -r '.cf_team_domain // ""' "${OPTIONS_FILE}")}"
+  export CF_AUD="${CF_AUD:-$(jq -r '.cf_aud // ""' "${OPTIONS_FILE}")}"
+  export BEARER_TOKEN="${BEARER_TOKEN:-$(jq -r '.bearer_token // ""' "${OPTIONS_FILE}")}"
+  export MAX_RAM_MB="${MAX_RAM_MB:-$(jq -r '.max_ram_mb // 1250' "${OPTIONS_FILE}")}"
+  export IDLE_SLEEP_SEC="${IDLE_SLEEP_SEC:-$(jq -r '.idle_sleep_sec // 180' "${OPTIONS_FILE}")}"
+  export EPHEMERAL_TTL_SEC="${EPHEMERAL_TTL_SEC:-$(jq -r '.ephemeral_ttl_sec // 900' "${OPTIONS_FILE}")}"
 fi
+
+export AUTH_MODE="${AUTH_MODE:-bearer_token}"
+export MAX_RAM_MB="${MAX_RAM_MB:-1250}"
+export IDLE_SLEEP_SEC="${IDLE_SLEEP_SEC:-180}"
+export EPHEMERAL_TTL_SEC="${EPHEMERAL_TTL_SEC:-900}"
 
 export PORT="${PORT:-8787}"
 export XVNC_HOST="${XVNC_HOST:-127.0.0.1}"

@@ -122,12 +122,50 @@ export const CHROMIUM_HAOS_ARGS = Object.freeze([
   "--js-flags=--max-old-space-size=512",
   "--disable-extensions",
   "--disable-background-networking",
+  "--disable-blink-features=AutomationControlled",
   "--disable-features=WebAuthenticationCableV2Support,WebAuthenticationRemoteDesktopSupport",
   "--mute-audio",
   "--no-first-run",
   "--no-default-browser-check",
   ...CHROMIUM_ANTI_SSRF_ARGS,
 ]);
+
+const PROFILE_CACHE_DIRS = Object.freeze([
+  "Cache",
+  "Code Cache",
+  "GPUCache",
+  "DawnCache",
+  "DawnGraphiteCache",
+  "DawnWebGPUCache",
+  "GrShaderCache",
+  "ShaderCache",
+  "GraphiteDawnCache",
+  path.join("Service Worker", "CacheStorage"),
+  path.join("Service Worker", "ScriptCache"),
+]);
+
+/**
+ * Prunes regenerable Chromium cache bloat inside a persistent profile directory
+ * while keeping Cookies, Local Storage, IndexedDB, and storage-state.json intact
+ * (inspired by browser-use SKIP_COPY). Keeps persistent profiles ~10 MB instead of 400 MB.
+ */
+export async function pruneProfileCaches(profileDir, fsOps = fs) {
+  if (!profileDir) return { pruned: 0 };
+  const roots = [profileDir, path.join(profileDir, "Default")];
+  let pruned = 0;
+  for (const root of roots) {
+    for (const rel of PROFILE_CACHE_DIRS) {
+      const target = path.join(root, rel);
+      try {
+        await fsOps.rm(target, { recursive: true, force: true });
+        pruned += 1;
+      } catch {
+        // ignore missing or locked cache dirs
+      }
+    }
+  }
+  return { pruned };
+}
 
 /**
  * Injected into every page/frame before page scripts run.
@@ -137,6 +175,24 @@ export const CHROMIUM_HAOS_ARGS = Object.freeze([
  */
 export function disableWebAuthnInCloudBrowser() {
   try {
+    // Reduce false-positive automation blocks on legitimate portals (banks, airlines, SSO)
+    if (typeof navigator !== "undefined") {
+      try {
+        Object.defineProperty(Object.getPrototypeOf(navigator), "webdriver", {
+          get: () => undefined,
+          configurable: true,
+        });
+      } catch {
+        try {
+          Object.defineProperty(navigator, "webdriver", {
+            get: () => undefined,
+            configurable: true,
+          });
+        } catch {
+          // ignore
+        }
+      }
+    }
     if (typeof window !== "undefined" && "PublicKeyCredential" in window) {
       try {
         Object.defineProperty(window, "PublicKeyCredential", {
@@ -352,6 +408,7 @@ export function createBrowserManager(config, deps = {}) {
       headless: false,
       viewport,
       env: { ...process.env, DISPLAY: ":99" },
+      ignoreDefaultArgs: ["--enable-automation"],
       args: [...CHROMIUM_HAOS_ARGS],
     });
 
@@ -589,6 +646,8 @@ export function createBrowserManager(config, deps = {}) {
     }
     if (closing.mode === "ephemeral") {
       await fsOps.rm(closing.userDataDir, { recursive: true, force: true }).catch(() => {});
+    } else if (closing.mode === "persistent") {
+      await pruneProfileCaches(closing.userDataDir, fsOps).catch(() => {});
     }
     return { ok: true, value: { closedSessionId: closing.id } };
   }

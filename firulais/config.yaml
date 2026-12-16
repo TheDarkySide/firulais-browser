@@ -1,8 +1,8 @@
-name: "Firulais"
-version: "0.3.0"
+name: "Firulais Browser"
+version: "0.3.1"
 slug: "firulais"
-description: "Your loyal Home Assistant AI browser that fetches the web for you — Playwright + KasmVNC with Zero-Trust auth, Anti-SSRF and auto-sleep."
-url: "https://github.com/TheDarkySide/haos-firulais"
+description: "Your loyal always-cloud AI & human-in-the-loop browser — Playwright + CDP Live Touch Canvas with Zero-Trust auth, Anti-SSRF and auto-sleep."
+url: "https://github.com/TheDarkySide/firulais-browser"
 image: "ghcr.io/thedarkyside/firulais-{arch}"
 arch:
   - amd64

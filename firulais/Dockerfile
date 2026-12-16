@@ -27,6 +27,14 @@ RUN chmod +x /run.sh \
   && npm ci --omit=dev \
   && chown -R firulais:firulais /opt/firulais
 
+LABEL org.opencontainers.image.title="Firulais Browser" \
+      org.opencontainers.image.description="Zero-Trust always-cloud AI & human-in-the-loop browser (Docker & Home Assistant OS)" \
+      org.opencontainers.image.source="https://github.com/TheDarkySide/firulais-browser" \
+      org.opencontainers.image.licenses="MIT"
+
 EXPOSE 8787
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS "http://127.0.0.1:${PORT:-8787}/health" >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/bin/dumb-init", "--", "/run.sh"]
