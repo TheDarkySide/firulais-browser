@@ -164,7 +164,7 @@ export function createBrowserManager(config, deps = {}) {
     };
   }
 
-  function ensureXvnc() {
+  async function ensureXvnc() {
     if (xvncProc && !xvncProc.killed) return;
     xvncProc = spawnFn(
       "Xvnc",
@@ -185,6 +185,21 @@ export function createBrowserManager(config, deps = {}) {
     xvncProc.on?.("exit", () => {
       xvncProc = null;
     });
+
+    // When running real Xvnc on Linux/HAOS, wait up to 3s for the X11 socket so
+    // Chromium never races Xvnc startup with "Missing X server or $DISPLAY".
+    if (!deps.spawnFn && process.platform === "linux") {
+      const x11Socket = "/tmp/.X11-unix/X99";
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline) {
+        try {
+          await fsOps.access(x11Socket);
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+    }
   }
 
   function stopXvnc() {
@@ -253,7 +268,7 @@ export function createBrowserManager(config, deps = {}) {
 
     const viewport = input.viewport ?? { width: 1280, height: 800 };
 
-    ensureXvnc();
+    await ensureXvnc();
     const chromium = await getChromium();
     const context = await chromium.launchPersistentContext(userDataDir, {
       headless: false,
