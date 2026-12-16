@@ -556,6 +556,78 @@ export function createBrowserManager(config, deps = {}) {
       }
     };
 
+    const recordSessionDownload = async (sessionRef, { filename, mimeType, url, writeTo }) => {
+      const dlId = `dl_${randomUUID().slice(0, 10)}`;
+      const safeName = sanitizeDownloadFilename(filename);
+      const sessionDlDir = path.join(config.downloadsDir, sessionRef.id);
+      const targetPath = path.join(sessionDlDir, `${dlId}-${safeName}`);
+      try {
+        await fsOps.mkdir(sessionDlDir, { recursive: true });
+        await writeTo(targetPath);
+        const stat = await fsOps.stat(targetPath);
+        if (stat.size <= 0 || stat.size > MAX_DOWNLOAD_BYTES) {
+          await fsOps.rm(targetPath, { force: true }).catch(() => {});
+          return;
+        }
+        const record = {
+          downloadId: dlId,
+          filename: safeName,
+          mimeType: mimeType || guessMimeFromFilename(safeName),
+          sizeBytes: stat.size,
+          filePath: targetPath,
+          url: scrubSensitiveText(url || ""),
+          downloadedAtIso: new Date(nowFn()).toISOString(),
+        };
+        sessionRef.downloads = [...(sessionRef.downloads || []), record];
+        while (sessionRef.downloads.length > MAX_STORED_DOWNLOADS) {
+          const evicted = sessionRef.downloads.shift();
+          if (evicted?.filePath) {
+            await fsOps.rm(evicted.filePath, { force: true }).catch(() => {});
+          }
+        }
+      } catch {
+        await fsOps.rm(targetPath, { force: true }).catch(() => {});
+      }
+    };
+
+    const seenPdfResponses = new WeakSet();
+    const handlePdfResponse = async (response) => {
+      if (!active || !response || seenPdfResponses.has(response)) return;
+      seenPdfResponses.add(response);
+      const sessionRef = active;
+      try {
+        const status = typeof response.status === "function" ? response.status() : 0;
+        if (status < 200 || status >= 300) return;
+        const headers = typeof response.headers === "function" ? response.headers() : {};
+        const contentType = String(headers["content-type"] || "").toLowerCase();
+        if (!contentType.includes("application/pdf")) return;
+        const disposition = String(headers["content-disposition"] || "");
+        if (/^\s*attachment\b/i.test(disposition)) return; // handled by page.on('download')
+
+        const matchName =
+          disposition.match(/filename\*?=(?:UTF-8''|")?([^";\r\n]+)/i)?.[1]?.trim() || "";
+        let fallbackName = "document.pdf";
+        try {
+          const parsed = new URL(response.url());
+          const base = path.basename(parsed.pathname);
+          if (base) fallbackName = base.toLowerCase().endsWith(".pdf") ? base : `${base}.pdf`;
+        } catch {
+          // keep default
+        }
+        const filename = matchName ? decodeURIComponent(matchName.replace(/"/g, "")) : fallbackName;
+        const bodyBuf = await response.body();
+        if (!Buffer.isBuffer(bodyBuf) || bodyBuf.length === 0) return;
+        await recordSessionDownload(sessionRef, {
+          filename,
+          mimeType: "application/pdf",
+          url: typeof response.url === "function" ? response.url() : "",
+          writeTo: (dest) => fsOps.writeFile(dest, bodyBuf),
+        });
+      } catch {
+        // ignore response body errors on aborted navigations
+      }
+    };
+
     const attachPageLifecycle = (targetPage) => {
       if (typeof targetPage?.on === "function") {
         targetPage.on("crash", () => {
@@ -590,40 +662,6 @@ export function createBrowserManager(config, deps = {}) {
             ];
           }
         });
-        const recordSessionDownload = async (sessionRef, { filename, mimeType, url, writeTo }) => {
-          const dlId = `dl_${randomUUID().slice(0, 10)}`;
-          const safeName = sanitizeDownloadFilename(filename);
-          const sessionDlDir = path.join(config.downloadsDir, sessionRef.id);
-          const targetPath = path.join(sessionDlDir, `${dlId}-${safeName}`);
-          try {
-            await fsOps.mkdir(sessionDlDir, { recursive: true });
-            await writeTo(targetPath);
-            const stat = await fsOps.stat(targetPath);
-            if (stat.size <= 0 || stat.size > MAX_DOWNLOAD_BYTES) {
-              await fsOps.rm(targetPath, { force: true }).catch(() => {});
-              return;
-            }
-            const record = {
-              downloadId: dlId,
-              filename: safeName,
-              mimeType: mimeType || guessMimeFromFilename(safeName),
-              sizeBytes: stat.size,
-              filePath: targetPath,
-              url: scrubSensitiveText(url || ""),
-              downloadedAtIso: new Date(nowFn()).toISOString(),
-            };
-            sessionRef.downloads = [...(sessionRef.downloads || []), record];
-            while (sessionRef.downloads.length > MAX_STORED_DOWNLOADS) {
-              const evicted = sessionRef.downloads.shift();
-              if (evicted?.filePath) {
-                await fsOps.rm(evicted.filePath, { force: true }).catch(() => {});
-              }
-            }
-          } catch {
-            await fsOps.rm(targetPath, { force: true }).catch(() => {});
-          }
-        };
-
         // Capture browser downloads into a bounded per-session tmp directory (max 15 MB, rolling 5 files)
         targetPage.on("download", async (download) => {
           if (!active) return;
@@ -637,43 +675,8 @@ export function createBrowserManager(config, deps = {}) {
           });
         });
 
-        // Also capture inline PDF responses (Content-Disposition: inline) that Chromium renders
-        // in its built-in PDF viewer without firing Playwright's download event.
-        targetPage.on("response", async (response) => {
-          if (!active) return;
-          const sessionRef = active;
-          try {
-            const status = typeof response.status === "function" ? response.status() : 0;
-            if (status < 200 || status >= 300) return;
-            const headers = typeof response.headers === "function" ? response.headers() : {};
-            const contentType = String(headers["content-type"] || "").toLowerCase();
-            if (!contentType.includes("application/pdf")) return;
-            const disposition = String(headers["content-disposition"] || "");
-            if (/^\s*attachment\b/i.test(disposition)) return; // handled by page.on('download')
-
-            const matchName =
-              disposition.match(/filename\*?=(?:UTF-8''|")?([^";\r\n]+)/i)?.[1]?.trim() || "";
-            let fallbackName = "document.pdf";
-            try {
-              const parsed = new URL(response.url());
-              const base = path.basename(parsed.pathname);
-              if (base) fallbackName = base.toLowerCase().endsWith(".pdf") ? base : `${base}.pdf`;
-            } catch {
-              // keep default
-            }
-            const filename = matchName ? decodeURIComponent(matchName.replace(/"/g, "")) : fallbackName;
-            const bodyBuf = await response.body();
-            if (!Buffer.isBuffer(bodyBuf) || bodyBuf.length === 0) return;
-            await recordSessionDownload(sessionRef, {
-              filename,
-              mimeType: "application/pdf",
-              url: typeof response.url === "function" ? response.url() : "",
-              writeTo: (dest) => fsOps.writeFile(dest, bodyBuf),
-            });
-          } catch {
-            // ignore response body errors on aborted navigations
-          }
-        });
+        // Also capture inline PDF responses (Content-Disposition: inline) on the page directly
+        targetPage.on("response", handlePdfResponse);
         targetPage.on("close", () => {
           if (!active || active.page !== targetPage) return;
           const remaining =
@@ -693,8 +696,9 @@ export function createBrowserManager(config, deps = {}) {
     attachPageLifecycle(page);
 
     // Auto-switch active page to newly opened OAuth/login popups (e.g. "Sign in with Google"),
-    // and cap total open tabs to 3 to protect 8 GB HAOS RAM.
+    // capture inline PDFs from popups from frame 0, and cap total open tabs to 3.
     if (typeof context.on === "function") {
+      context.on("response", handlePdfResponse);
       context.on("page", async (newPage) => {
         if (!active) return;
         attachPageLifecycle(newPage);

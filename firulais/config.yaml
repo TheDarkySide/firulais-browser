@@ -1,5 +1,5 @@
 name: "Firulais Browser"
-version: "0.4.2"
+version: "0.4.3"
 slug: "firulais"
 description: "Your loyal always-cloud AI & human-in-the-loop browser — Playwright + CDP Live Touch Canvas with Zero-Trust auth, Anti-SSRF and auto-sleep."
 url: "https://github.com/TheDarkySide/firulais-browser"
