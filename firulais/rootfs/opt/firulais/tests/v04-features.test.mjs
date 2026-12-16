@@ -100,6 +100,12 @@ describe("Firulais v0.4.0 features (Downloads, Upload, Shadow DOM / CDP AXTree, 
           route: vi.fn(async () => {}),
           pages: () => [fakePage],
           newPage: async () => fakePage,
+          request: {
+            get: vi.fn(async () => ({
+              ok: () => true,
+              body: async () => Buffer.from("%PDF-1.4 REAL FETCHED RECEIPT"),
+            })),
+          },
           storageState: vi.fn(async () => {}),
           close: vi.fn(async () => {}),
         }),
@@ -177,7 +183,8 @@ describe("Firulais v0.4.0 features (Downloads, Upload, Shadow DOM / CDP AXTree, 
       expect(dlRaw.headers.get("content-type")).toBe("application/pdf");
       expect(await dlRaw.text()).toBe("%PDF-1.4 FAKE INVOICE");
 
-      // Simulate inline PDF response (Content-Disposition: inline) -> also captured cleanly!
+      // Simulate inline PDF response where Chromium's PDF viewer replaces body() with HTML wrapper;
+      // Firulais must fall back to context.request.get() with session cookies and capture %PDF bytes.
       pageEvents.emit("response", {
         status: () => 200,
         url: () => "https://portal.example.com/genteag/aopenpdf.aspx?token=abc",
@@ -185,12 +192,18 @@ describe("Firulais v0.4.0 features (Downloads, Upload, Shadow DOM / CDP AXTree, 
           "content-type": "application/pdf",
           "content-disposition": "inline; filename=recibo-nov.pdf",
         }),
-        body: async () => Buffer.from("%PDF-1.4 INLINE RECEIPT"),
+        body: async () => Buffer.from("<!doctype html><html><body>PDF viewer wrapper</body></html>"),
       });
       await new Promise((r) => setTimeout(r, 40));
       const dlList2 = await (await fetch(`${base}/v1/sessions/${sid}/downloads`, { headers })).json();
       expect(dlList2.value.downloads).toHaveLength(2);
       expect(dlList2.value.downloads[1].filename).toBe("recibo-nov.pdf");
+      const dl2Full = await (
+        await fetch(`${base}/v1/sessions/${sid}/downloads/${dlList2.value.downloads[1].downloadId}`, { headers })
+      ).json();
+      expect(Buffer.from(dl2Full.value.base64Data, "base64").toString("utf8")).toBe(
+        "%PDF-1.4 REAL FETCHED RECEIPT"
+      );
 
       // Upload file into Shadow DOM file_input via POST /upload
       const upRes = await (await fetch(`${base}/v1/sessions/${sid}/upload`, {

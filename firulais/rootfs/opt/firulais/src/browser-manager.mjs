@@ -615,7 +615,18 @@ export function createBrowserManager(config, deps = {}) {
           // keep default
         }
         const filename = matchName ? decodeURIComponent(matchName.replace(/"/g, "")) : fallbackName;
-        const bodyBuf = await response.body();
+        let bodyBuf = await response.body();
+        // Chromium's built-in PDF viewer replaces inline PDF navigation response.body() with a
+        // 601-byte HTML <template shadowrootmode="closed"> wrapper. Re-fetch raw PDF bytes using
+        // the BrowserContext's authenticated cookie jar via context.request.get().
+        const isPdfMagic = (buf) =>
+          Buffer.isBuffer(buf) && buf.length >= 4 && buf.subarray(0, 4).toString("ascii") === "%PDF";
+        if (!isPdfMagic(bodyBuf) && typeof sessionRef.context?.request?.get === "function") {
+          const directRes = await sessionRef.context.request.get(response.url(), { timeout: 20_000 });
+          if (directRes.ok()) {
+            bodyBuf = await directRes.body();
+          }
+        }
         if (!Buffer.isBuffer(bodyBuf) || bodyBuf.length === 0) return;
         await recordSessionDownload(sessionRef, {
           filename,
